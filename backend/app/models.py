@@ -19,8 +19,9 @@ class OrderStatus(str, enum.Enum):
 
 VALID_ORDER_TRANSITIONS = {
     OrderStatus.PENDING: {OrderStatus.PAID, OrderStatus.EXPIRED},
+    # 过期订单允许在收到支付渠道的延迟成功回调后补记为已支付（用户实际已付款）
+    OrderStatus.EXPIRED: {OrderStatus.PAID},
     OrderStatus.PAID: set(),
-    OrderStatus.EXPIRED: set(),
     OrderStatus.REFUNDED: set(),
     OrderStatus.CANCELLED: set(),
 }

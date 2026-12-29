@@ -3,9 +3,6 @@
 
 import threading
 import time
-import hashlib
-import json
-import gc
 from .config import Config
 
 
@@ -24,10 +21,6 @@ class SmartCache:
         self._lock = threading.RLock()
         self._hits = 0
         self._misses = 0
-
-    def _generate_key(self, *args, **kwargs):
-        key_data = json.dumps({'args': args, 'kwargs': kwargs}, sort_keys=True, default=str)
-        return hashlib.sha256(key_data.encode()).hexdigest()
 
     def get(self, key):
         with self._lock:
@@ -88,40 +81,11 @@ class SmartCache:
                 self._expire_times.pop(k, None)
                 self._access_times.pop(k, None)
 
-    def cleanup_expired(self):
-        with self._lock:
-            current_time = time.time()
-            expired_keys = [k for k, v in self._expire_times.items() if v <= current_time]
-            for k in expired_keys:
-                self._cache.pop(k, None)
-                self._expire_times.pop(k, None)
-                self._access_times.pop(k, None)
-            return len(expired_keys)
-
-    def get_stats(self):
-        with self._lock:
-            total = self._hits + self._misses
-            hit_rate = self._hits / total if total > 0 else 0
-            return {
-                'hits': self._hits,
-                'misses': self._misses,
-                'hit_rate': f"{hit_rate*100:.1f}%",
-                'size': len(self._cache)
-            }
-
     def clear(self):
         with self._lock:
             self._cache.clear()
             self._expire_times.clear()
             self._access_times.clear()
-
-    def clear_and_gc(self):
-        """清空缓存并触发垃圾回收，释放内存"""
-        with self._lock:
-            self._cache.clear()
-            self._expire_times.clear()
-            self._access_times.clear()
-        gc.collect()
 
     def remove_by_prefix(self, prefix):
         """按前缀批量删除缓存项"""

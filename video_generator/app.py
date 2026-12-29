@@ -3,6 +3,7 @@
 This file contains module-level setup (console, imports) and the entry point.
 All business logic lives in video_generator/mixins/ modules.
 """
+from video_generator.diagnostics import log_swallowed
 import tkinter as tk
 import os
 import sys
@@ -97,16 +98,15 @@ if sys.platform == "win32" and _should_show_console:
         HANDLER_ROUTINE = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
         _handler = HANDLER_ROUTINE(_console_ctrl_handler)
         ctypes.windll.kernel32.SetConsoleCtrlHandler(_handler, True)
-    except Exception:
-        pass
+    except Exception as _diag_exc:
+     log_swallowed("app", _diag_exc, "warning")
 
     if _is_pythonw or _has_no_console:
         try:
             sys.stdout = open('CONOUT$', 'w', encoding='utf-8')
             sys.stderr = open('CONOUT$', 'w', encoding='utf-8')
-        except OSError:
-            # AllocConsole 可能失败（权限不足等），保持 _NullWriter
-            pass
+        except OSError as _diag_exc:            # AllocConsole 可能失败（权限不足等），保持 _NullWriter
+            log_swallowed("app", _diag_exc, "warning")
 
     ctypes.windll.kernel32.SetConsoleTitleW("短视频生成器 - 日志控制台")
 
@@ -128,8 +128,8 @@ def _print_console_banner():
         print("   • 关闭主程序时此窗口会自动关闭")
         print("=" * 60)
         print()
-    except UnicodeEncodeError:
-        pass
+    except UnicodeEncodeError as _diag_exc:
+     log_swallowed("app:_print_console_banner", _diag_exc, "warning")
 
 
 warnings.filterwarnings("ignore", message="urllib3.*doesn't match a supported version", module="requests")
@@ -147,6 +147,59 @@ class VideoGenApp(
     ResourceMixin,
 ):
     """短视频生成器 - 主应用类（Mixin 组合，业务逻辑在各 Mixin 模块中）"""
+
+    def __init__(self, root):
+        import threading
+        from video_generator.diagnostics import StateGuard, TaskState
+
+        self._main_thread = threading.current_thread()
+        root._main_thread = self._main_thread
+        self._state_guard = StateGuard()
+        self._task_state = TaskState()
+        self._task_lock = threading.RLock()
+        self._task_running_value = False
+        super().__init__(root)
+        # 复用同一把可重入锁，避免 resource_lock 与 _state_guard 各自为政
+        self.resource_lock = self._state_guard._lock
+
+    def __setattr__(self, name, value):
+        if name == "shots_data" and hasattr(self, "_state_guard"):
+            with self._state_guard:
+                super().__setattr__(name, value)
+        else:
+            super().__setattr__(name, value)
+
+    # ---- P1.2: 跨线程共享状态与 Tk 调度 ----
+    @property
+    def task_running(self) -> bool:
+        with self._task_lock:
+            return self._task_running_value
+
+    @task_running.setter
+    def task_running(self, value) -> None:
+        with self._task_lock:
+            self._task_running_value = bool(value)
+            # 新任务启动时清除上一次的取消标记
+            if value and hasattr(self, "_task_state"):
+                self._task_state.clear_cancel()
+
+    @property
+    def task_cancelled(self) -> bool:
+        """本次任务是否被用户主动取消（区别于任务正常结束时的 task_running=False）"""
+        if hasattr(self, "_task_state"):
+            return self._task_state.cancel_requested
+        return False
+
+    def ui_call(self, fn, *args, **kwargs) -> bool:
+        """统一的线程安全 Tk 调度入口，替代后台线程直接调用 root.after(0, ...)。"""
+        from video_generator.diagnostics import ui_call
+        return ui_call(self.root, fn, *args, **kwargs)
+
+    def snapshot_shots(self) -> list:
+        """获取分镜列表的线程安全快照，供后台遍历使用。"""
+        from video_generator.diagnostics import StateGuard
+        with self._state_guard:
+            return StateGuard.snapshot_shots(getattr(self, "shots_data", None))
 
     def start_periodic_update_check(self, interval_hours=24):
         """启动周期性更新检查"""

@@ -7,8 +7,7 @@
 3. 内容类型分类优化
 """
 
-import re
-from typing import Dict, List, Tuple, Optional
+from typing import Tuple
 
 # ==================== 国家/地区实体映射（完整版）====================
 # 包含常见的中文别名、繁体字、误识别纠正
@@ -155,7 +154,7 @@ ORGANIZATION_MAPPING = {
     
     # 政府机构
     '国防部': 'Ministry of Defense, Pentagon', '國防部': 'Ministry of Defense, Pentagon',
-    '外交部': 'Foreign Ministry', '外交部': 'Foreign Ministry',
+ '外交部': 'Foreign Ministry',
     '白宫': 'White House, US President', '白宮': 'White House, US President',
     '克里姆林宫': 'Kremlin, Russian government', '克里姆林宮': 'Kremlin, Russian government',
 }
@@ -172,20 +171,10 @@ MILITARY_MAPPING = {
     '军舰': 'warship, naval vessel', '軍艦': 'warship, naval vessel',
     '潜艇': 'submarine', '潛艇': 'submarine',
     '坦克': 'tank, armored vehicle',
-    '防空': 'air defense, anti-aircraft', '防空': 'air defense, anti-aircraft',
+ '防空': 'air defense, anti-aircraft',
     '雷达': 'radar', '雷達': 'radar',
     '核设施': 'nuclear facility', '核設施': 'nuclear facility',
-    '核武器': 'nuclear weapon', '核武器': 'nuclear weapon',
-}
-
-# ==================== 上下文关联映射 ====================
-# 用于处理"那裡的普通老百姓"这类需要上下文理解的文本
-CONTEXT_ASSOCIATIONS = {
-    # 当前面提到某个国家/地点，后面的"那里"应该关联到它
-    '朝鲜': ['那里', '那裡', '当地', '當地', '本地', '这个国家', '這個國家', '老百姓', '人民', '民众', '民眾'],
-    '伊朗': ['那里', '那裡', '当地', '當地', '本地', '这个国家', '這個國家', '老百姓', '人民', '民众', '民眾'],
-    '俄罗斯': ['那里', '那裡', '当地', '當地', '本地', '这个国家', '這個國家', '老百姓', '人民', '民众', '民眾'],
-    '以色列': ['那里', '那裡', '当地', '當地', '本地', '这个国家', '這個國家', '老百姓', '人民', '民众', '民眾'],
+ '核武器': 'nuclear weapon',
 }
 
 # ==================== 内容类型关键词映射 ====================
@@ -253,117 +242,7 @@ class EnhancedContentRecognizer:
         self.organization_mapping = ORGANIZATION_MAPPING
         self.military_mapping = MILITARY_MAPPING
         self.content_type_keywords = CONTENT_TYPE_KEYWORDS
-        self.context_associations = CONTEXT_ASSOCIATIONS
-        
-        # 上下文历史记录（用于处理"那里"等代词）
-        self.context_history = []
-        self.last_country = None
-        self.last_region = None
-        self.last_city = None
-    
-    def update_context(self, text: str):
-        """更新上下文，记录最近提到的国家/地区"""
-        # 检测国家
-        for cn_name, en_value in self.country_mapping.items():
-            if cn_name in text:
-                self.last_country = (cn_name, en_value)
-                break
-        
-        # 检测地区
-        for cn_name, en_value in self.region_mapping.items():
-            if cn_name in text:
-                self.last_region = (cn_name, en_value)
-                break
-        
-        # 检测城市
-        for cn_name, en_value in self.city_mapping.items():
-            if cn_name in text:
-                self.last_city = (cn_name, en_value)
-                break
-    
-    def resolve_context_reference(self, text: str) -> Optional[Tuple[str, str]]:
-        """解析上下文引用，如"那里"、"当地"等
-        
-        返回: (中文名称, 英文翻译) 或 None
-        """
-        # 检查是否包含引用词
-        reference_words = ['那里', '那裡', '当地', '當地', '本地', '这个国家', '這個國家']
-        
-        has_reference = any(word in text for word in reference_words)
-        
-        if has_reference:
-            # 返回最近的国家/地区
-            if self.last_country:
-                return self.last_country
-            if self.last_region:
-                return self.last_region
-        
-        return None
-    
-    def identify_entities(self, text: str) -> Dict[str, List[str]]:
-        """识别文本中的实体
-        
-        Returns:
-            {
-                'countries': [...],
-                'regions': [...],
-                'cities': [...],
-                'organizations': [...],
-                'military': [...],
-                'context_references': [...],  # 上下文引用
-            }
-        """
-        entities = {
-            'countries': [],
-            'regions': [],
-            'cities': [],
-            'organizations': [],
-            'military': [],
-            'context_references': [],
-        }
-        
-        # 先更新上下文
-        self.update_context(text)
-        
-        # 解析上下文引用
-        context_ref = self.resolve_context_reference(text)
-        if context_ref:
-            entities['context_references'].append(context_ref)
-        
-        # 识别国家（优先匹配长的名称）
-        for cn_name, en_value in sorted(self.country_mapping.items(), key=lambda x: -len(x[0])):
-            if cn_name in text:
-                # 避免重复添加
-                en_simple = en_value.split(',')[0]
-                if en_simple not in [e.split(',')[0] for e in entities['countries']]:
-                    entities['countries'].append(en_value)
-        
-        # 识别地区
-        for cn_name, en_value in sorted(self.region_mapping.items(), key=lambda x: -len(x[0])):
-            if cn_name in text:
-                if en_value not in entities['regions']:
-                    entities['regions'].append(en_value)
-        
-        # 识别城市
-        for cn_name, en_value in sorted(self.city_mapping.items(), key=lambda x: -len(x[0])):
-            if cn_name in text:
-                if en_value not in entities['cities']:
-                    entities['cities'].append(en_value)
-        
-        # 识别组织
-        for cn_name, en_value in sorted(self.organization_mapping.items(), key=lambda x: -len(x[0])):
-            if cn_name in text:
-                if en_value not in entities['organizations']:
-                    entities['organizations'].append(en_value)
-        
-        # 识别军事相关
-        for cn_name, en_value in sorted(self.military_mapping.items(), key=lambda x: -len(x[0])):
-            if cn_name in text:
-                if en_value not in entities['military']:
-                    entities['military'].append(en_value)
-        
-        return entities
-    
+
     def detect_content_type(self, text: str) -> Tuple[str, str]:
         """检测内容类型
         
@@ -387,50 +266,6 @@ class EnhancedContentRecognizer:
         
         return 'general', 'documentary photography, news footage style, realistic'
     
-    def generate_prompt_entities(self, text: str) -> str:
-        """生成提示词中的实体部分
-        
-        将识别到的实体转换为英文提示词
-        """
-        entities = self.identify_entities(text)
-        
-        prompt_parts = []
-        
-        # 添加上下文引用（最重要）
-        if entities['context_references']:
-            for cn_name, en_value in entities['context_references']:
-                prompt_parts.append(f"in {en_value.split(',')[0]}")
-        
-        # 添加国家
-        if entities['countries']:
-            prompt_parts.extend(entities['countries'][:2])  # 最多2个国家
-        
-        # 添加组织
-        if entities['organizations']:
-            prompt_parts.extend(entities['organizations'][:2])
-        
-        # 添加军事相关
-        if entities['military']:
-            prompt_parts.extend(entities['military'][:3])
-        
-        # 添加城市
-        if entities['cities']:
-            prompt_parts.extend(entities['cities'][:2])
-        
-        # 添加地区
-        if entities['regions']:
-            prompt_parts.extend(entities['regions'][:1])
-        
-        return ', '.join(prompt_parts) if prompt_parts else ''
-    
-    def reset_context(self):
-        """重置上下文（用于新的分镜任务）"""
-        self.context_history = []
-        self.last_country = None
-        self.last_region = None
-        self.last_city = None
-
-
 # 创建全局实例
 enhanced_recognizer = EnhancedContentRecognizer()
 

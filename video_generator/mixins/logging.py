@@ -1,4 +1,5 @@
 """Logging mixin - thread-safe logging with smart auto-scroll and file persistence."""
+from video_generator.diagnostics import log_swallowed
 import logging
 import os
 import threading
@@ -45,24 +46,14 @@ def _get_file_logger(base_dir):
         return _file_logger
 
 
-def safe_print(*args, **kwargs):
-    """线程安全的 print 替代函数"""
-    with _print_lock:
-        try:
-            kwargs.setdefault('flush', True)
-            print(*args, **kwargs)
-        except Exception:
-            pass
-
-
 def safe_print_exc():
     """线程安全的 traceback.print_exc 替代函数"""
     with _print_lock:
         try:
             traceback.print_exc()
             sys.stderr.flush()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("logging:safe_print_exc", _diag_exc, "warning")
 
 
 class LoggingMixin:
@@ -89,12 +80,15 @@ class LoggingMixin:
             while True:
                 messages.append(self._log_queue.get_nowait())
         except queue.Empty:
+            # 队列排空属于正常退出条件，不应记录警告日志
             pass
 
         if not messages:
             return
 
+        prev_state = None
         try:
+            prev_state = self.txt_log.cget('state')
             self.txt_log.configure(state=tk.NORMAL)
             combined = '\n'.join(messages) + '\n'
             self.txt_log.insert(tk.END, combined)
@@ -107,8 +101,14 @@ class LoggingMixin:
 
             if not self._user_scrolling:
                 self.txt_log.see(tk.END)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("logging:LoggingMixin._flush_log_queue", _diag_exc, "debug")
+        finally:
+            if prev_state is not None:
+                try:
+                    self.txt_log.configure(state=prev_state)
+                except Exception as _diag_exc:
+                    log_swallowed("logging:LoggingMixin._flush_log_queue", _diag_exc, "debug")
 
     def log(self, message):
         """线程安全日志 - Queue批量消费 + GUI智能滚动 + 控制台同步输出
@@ -122,16 +122,16 @@ class LoggingMixin:
         with _print_lock:
             try:
                 print(log_message)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("logging:LoggingMixin.log", _diag_exc, "warning")
 
         try:
             if hasattr(self, 'base_dir') and self.base_dir:
                 fl = _get_file_logger(self.base_dir)
                 if fl:
                     fl.info(message)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("logging:LoggingMixin.log", _diag_exc, "debug")
 
         self._ensure_log_queue()
         try:
@@ -140,8 +140,8 @@ class LoggingMixin:
             try:
                 self._log_queue.get_nowait()
                 self._log_queue.put_nowait(log_message)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("logging:LoggingMixin.log", _diag_exc, "debug")
 
         if hasattr(self, 'root') and self.root and not self._log_flush_scheduled:
             self._log_flush_scheduled = True
@@ -168,8 +168,8 @@ class LoggingMixin:
         with _print_lock:
             try:
                 print(exc_info, flush=True)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("logging:LoggingMixin._log_exception", _diag_exc, "warning")
 
     def _toggle_auto_scroll(self):
         if hasattr(self, '_auto_scroll_var'):
@@ -202,8 +202,8 @@ class LoggingMixin:
                     self._user_scrolling = True
                     if hasattr(self, '_auto_scroll_var'):
                         self._auto_scroll_var.set(False)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("logging:LoggingMixin._on_log_scroll", _diag_exc, "debug")
 
     def _on_log_scrollbar(self, *args):
         if not hasattr(self, 'txt_log') or not self.txt_log:
@@ -220,8 +220,8 @@ class LoggingMixin:
                 self._user_scrolling = True
                 if hasattr(self, '_auto_scroll_var'):
                     self._auto_scroll_var.set(False)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("logging:LoggingMixin._on_log_scrollbar", _diag_exc, "debug")
 
     def _setup_smart_scroll(self):
         """初始化智能滚动监听（在日志文本框创建后调用）"""

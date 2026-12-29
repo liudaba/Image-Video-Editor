@@ -155,9 +155,13 @@ if command -v ufw &> /dev/null; then
     ufw allow 22/tcp
     ufw allow 80/tcp
     ufw allow 443/tcp
+    # P0: 显式拒绝外部直连 8000（API 只接受同机 Nginx 转发）
+    ufw deny 8000/tcp
     ufw --force enable
-    echo "   ✅ UFW 防火墙已配置"
+    echo "   ✅ UFW 防火墙已配置（含 8000 端口隔离）"
 elif command -v iptables &> /dev/null; then
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A INPUT -p tcp --dport 8000 -j DROP
     iptables -A INPUT -p tcp --dport 22 -j ACCEPT
     iptables -A INPUT -p tcp --dport 80 -j ACCEPT
     iptables -A INPUT -p tcp --dport 443 -j ACCEPT
@@ -203,6 +207,8 @@ echo ""
 echo "  下一步:"
 echo "  1. 确保 keys/.license_sign_private.pem（私钥）和 .license_verify_pubkey.pem（公钥）已就位"
 echo "     公钥文件需复制到客户端项目根目录，打包时自动包含"
+echo "  1b. 启用微信支付前，务必在 .env 配置 WECHAT_PLATFORM_CERT_PATH、"
+echo "      WECHAT_PLATFORM_CERT_SERIAL_NO、32 位 WECHAT_API_KEY；未配置时 V3 回调将 fail-closed 拒绝"
 echo "  2. 运行 python obfuscate_build.py 混淆核心模块"
 echo "  3. 运行 python 01build_exe.py 打包客户端"
 echo "  4. 在管理后台创建版本记录"

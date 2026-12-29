@@ -212,6 +212,21 @@ D. 语句通顺：读起来语义不通的可能是识别错误
         "history": ["variety", "examples"],
         "culture": ["variety"],
         "sports": ["variety"],
+        # 中文内容类型映射（LLM 主题分析通常返回中文类别）
+        "军事": ["metaphor", "variety", "examples"],
+        "新闻": ["metaphor", "variety", "examples"],
+        "政治": ["metaphor", "variety", "examples"],
+        "社会": ["metaphor", "variety"],
+        "经济": ["metaphor", "variety"],
+        "通用": ["variety"],
+        "综合": ["variety"],
+        "科普": ["variety"],
+        "科学": ["variety"],
+        "自然": ["variety"],
+        "历史": ["variety", "examples"],
+        "文化": ["variety"],
+        "体育": ["variety"],
+        "娱乐": ["variety"],
     }
 
     @classmethod

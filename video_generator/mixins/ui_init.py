@@ -1,9 +1,9 @@
 """UI initialization mixin - window setup, variables, system services."""
+from video_generator.diagnostics import log_swallowed
 import os
 import sys
 import time
 import threading
-import warnings
 import tkinter as tk
 from tkinter import ttk, messagebox
 
@@ -14,12 +14,6 @@ from video_generator.ollama_client import (
     LLMConfig,
 )
 from video_generator.app_state import lazy_import, DEFAULT_MIN_SHOT_DURATION
-
-try:
-    from video_generator.arv_optimization import get_arv_prompter
-    ARV_OPTIMIZATION_AVAILABLE = True
-except ImportError:
-    ARV_OPTIMIZATION_AVAILABLE = False
 
 class UIInitMixin:
     def __init__(self, root):
@@ -55,9 +49,9 @@ class UIInitMixin:
                     parts.append(membership_name)
 
                 title_text = " | ".join(parts)
-                self.root.after(0, lambda: self.root.title(title_text))
+                self.ui_call(lambda: self.root.title(title_text))
             except Exception:
-                self.root.after(0, lambda: self.root.title(f"短视频生成器 v{get_version()} | 智能分镜工作流"))
+                self.ui_call(lambda: self.root.title(f"短视频生成器 v{get_version()} | 智能分镜工作流"))
 
         threading.Thread(target=_do_update, daemon=True).start()
 
@@ -73,8 +67,8 @@ class UIInitMixin:
         try:
             from ctypes import windll
             windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_init:UIInitMixin._initialize_ui", _diag_exc, "warning")
         
         # 配色方案
         self.bg_color = "#1e1e1e"
@@ -216,8 +210,8 @@ class UIInitMixin:
                 self.txt_script.configure(font=("Microsoft YaHei", self.font_size + 4))
             if hasattr(self, 'txt_log') and self.txt_log:
                 self.txt_log.configure(font=("Microsoft YaHei", self.font_size + 4))
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_init:UIInitMixin._update_fonts_only", _diag_exc, "debug")
     
 
     def on_window_resize(self, event):
@@ -324,8 +318,8 @@ class UIInitMixin:
             if btn:
                 try:
                     btn.configure(state=state)
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_init:UIInitMixin._set_action_buttons_state", _diag_exc, "debug")
         if state == "disabled":
             self._show_cancel_button(True)
         else:
@@ -339,12 +333,13 @@ class UIInitMixin:
                     btn.pack(fill=tk.X, pady=(0, 5))
                 else:
                     btn.pack_forget()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_init:UIInitMixin._show_cancel_button", _diag_exc, "debug")
 
     def _cancel_current_task(self):
         with self.task_lock:
             if self.task_running:
+                self._task_state.request_cancel()
                 self.task_running = False
                 self.task_paused = False
                 self.pause_event.set()
@@ -354,8 +349,8 @@ class UIInitMixin:
                 if renderer:
                     try:
                         renderer.cancel_render()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_init:UIInitMixin._cancel_current_task", _diag_exc, "warning")
 
     def _deferred_auth_check(self):
         self._auth_valid = False
@@ -372,28 +367,28 @@ class UIInitMixin:
                     if not server_ok:
                         license_status = mgr.check_license()
                         if not license_status["valid"]:
-                            self.root.after(0, self._on_auth_invalid)
+                            self.ui_call(self._on_auth_invalid)
                             return
                     mgr.start_heartbeat()
-                    mgr.set_auth_revoked_callback(lambda: self.root.after(0, self._on_auth_revoked))
-                    mgr.set_auth_recovered_callback(lambda: self.root.after(0, self._on_auth_recovered))
+                    mgr.set_auth_revoked_callback(lambda: self.ui_call(self._on_auth_revoked))
+                    mgr.set_auth_recovered_callback(lambda: self.ui_call(self._on_auth_recovered))
                     display = mgr.get_membership_display()
-                    self.root.after(0, lambda: self._on_auth_valid(display))
+                    self.ui_call(lambda: self._on_auth_valid(display))
                 elif mgr._try_silent_relogin():
                     license_status = mgr.check_license()
                     if license_status["valid"]:
                         mgr.start_heartbeat()
-                        mgr.set_auth_revoked_callback(lambda: self.root.after(0, self._on_auth_revoked))
-                        mgr.set_auth_recovered_callback(lambda: self.root.after(0, self._on_auth_recovered))
+                        mgr.set_auth_revoked_callback(lambda: self.ui_call(self._on_auth_revoked))
+                        mgr.set_auth_recovered_callback(lambda: self.ui_call(self._on_auth_recovered))
                         display = mgr.get_membership_display()
-                        self.root.after(0, lambda: self._on_auth_valid(display))
+                        self.ui_call(lambda: self._on_auth_valid(display))
                     else:
-                        self.root.after(0, self._on_auth_invalid)
+                        self.ui_call(self._on_auth_invalid)
                 else:
-                    self.root.after(0, self._on_auth_invalid)
+                    self.ui_call(self._on_auth_invalid)
             except Exception as e:
                 print(f"[AUTH] Deferred auth check error: {e}")
-                self.root.after(0, self._on_auth_invalid)
+                self.ui_call(self._on_auth_invalid)
 
         threading.Thread(target=_check, daemon=True).start()
 
@@ -444,8 +439,8 @@ class UIInitMixin:
                 self._update_auth_status_label(f"⏳ 剩余{days_left}天", "#f59e0b", "#1a2744")
             else:
                 self._update_auth_status_label("✅ 已授权", "#10b981", "#0d3325")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_init:UIInitMixin._refresh_auth_status_display", _diag_exc, "warning")
 
     def _on_auth_invalid(self):
         self._auth_valid = False
@@ -463,50 +458,51 @@ class UIInitMixin:
             return
         self._auth_revoked_handling = True
         try:
-            from video_generator.license_manager import LicenseManager
-            mgr = LicenseManager()
-            # 心跳连续失败触发，尝试向服务器验证一次
-            # 如果服务器确认有效，则恢复；否则标记失效
             try:
-                server_ok = mgr.verify_with_server()
-                if server_ok:
-                    self._on_auth_recovered()
-                    return
-            except Exception:
-                # 网络异常，无法验证服务器，保持当前状态
-                # 不弹出授权失效提示，避免网络波动误判
-                license_status = mgr.check_license()
-                if license_status.get("valid"):
-                    # 本地缓存仍有效，可能是网络波动，不强制登出
-                    return
-
-            # 服务器确认无效（非网络问题），尝试静默重登录
-            try:
-                if mgr._try_silent_relogin():
+                from video_generator.license_manager import LicenseManager
+                mgr = LicenseManager()
+                # 心跳连续失败触发，尝试向服务器验证一次
+                # 如果服务器确认有效，则恢复；否则标记失效
+                try:
+                    server_ok = mgr.verify_with_server()
+                    if server_ok:
+                        self._on_auth_recovered()
+                        return
+                except Exception:
+                    # 网络异常，无法验证服务器，保持当前状态
+                    # 不弹出授权失效提示，避免网络波动误判
                     license_status = mgr.check_license()
                     if license_status.get("valid"):
-                        mgr.start_heartbeat()
-                        mgr.set_auth_revoked_callback(lambda: self.root.after(0, self._on_auth_revoked))
-                        mgr.set_auth_recovered_callback(lambda: self.root.after(0, self._on_auth_recovered))
-                        display = mgr.get_membership_display()
-                        self._on_auth_valid(display)
+                        # 本地缓存仍有效，可能是网络波动，不强制登出
                         return
-            except Exception:
-                pass
-        except Exception:
-            pass
-        self._auth_valid = False
-        self._set_action_buttons_state("disabled")
-        self._update_auth_status_label("授权已失效 - 点击重新登录", "#ef4444", "#2d1215")
-        self._update_membership_title()
-        try:
-            from tkinter import messagebox
-            messagebox.showwarning("授权失效", "您的账号已被禁用或授权已失效，请重新登录。", parent=self.root)
-        except Exception:
-            pass
-        try:
+
+                # 服务器确认无效（非网络问题），尝试静默重登录
+                try:
+                    if mgr._try_silent_relogin():
+                        license_status = mgr.check_license()
+                        if license_status.get("valid"):
+                            mgr.start_heartbeat()
+                            mgr.set_auth_revoked_callback(lambda: self.ui_call(self._on_auth_revoked))
+                            mgr.set_auth_recovered_callback(lambda: self.ui_call(self._on_auth_recovered))
+                            display = mgr.get_membership_display()
+                            self._on_auth_valid(display)
+                            return
+                except Exception as _diag_exc:
+                    log_swallowed("ui_init:UIInitMixin._on_auth_revoked", _diag_exc, "debug")
+            except Exception as _diag_exc:
+                log_swallowed("ui_init:UIInitMixin._on_auth_revoked", _diag_exc, "debug")
+            self._auth_valid = False
+            self._set_action_buttons_state("disabled")
+            self._update_auth_status_label("授权已失效 - 点击重新登录", "#ef4444", "#2d1215")
+            self._update_membership_title()
+            try:
+                from tkinter import messagebox
+                messagebox.showwarning("授权失效", "您的账号已被禁用或授权已失效，请重新登录。", parent=self.root)
+            except Exception as _diag_exc:
+                log_swallowed("ui_init:UIInitMixin._on_auth_revoked", _diag_exc, "warning")
             self._show_login_dialog()
         finally:
+            # 任何提前 return 或异常路径都必须复位，否则后续授权失效回调会被永久忽略
             self._auth_revoked_handling = False
 
     def _on_auth_recovered(self):
@@ -652,15 +648,8 @@ class UIInitMixin:
         try:
             prompt_cache.clear()
             image_cache.clear()
-        except Exception:
-            pass
-
-        self.arv_prompter = None
-        if ARV_OPTIMIZATION_AVAILABLE:
-            try:
-                self.arv_prompter = get_arv_prompter()
-            except Exception:
-                pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_init:UIInitMixin._initialize_systems", _diag_exc, "warning")
 
         self.init_state_manager()
         self.init_event_system()
@@ -706,15 +695,15 @@ class UIInitMixin:
 
             self._detect_gpu_info_async()
 
-            self.root.after(0, lambda: self.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
-            self.root.after(0, lambda: self.log("  系统自检开始"))
-            self.root.after(0, lambda: self.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            self.ui_call(lambda: self.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
+            self.ui_call(lambda: self.log("  系统自检开始"))
+            self.ui_call(lambda: self.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"))
 
             # 启动时不再清空output_project，保留上次任务文件供查看
             # 仅在导入新音频/开始新任务时才清空（见 import_audio 和 generate_shots）
 
             self._readiness['config'] = True
-            self.root.after(0, lambda: self.log("  [1/7] ✅ 配置文件加载完成"))
+            self.ui_call(lambda: self.log("  [1/7] ✅ 配置文件加载完成"))
 
             auth_ok = False
             try:
@@ -722,17 +711,17 @@ class UIInitMixin:
                 mgr = LicenseManager()
                 result = mgr.check_license()
                 auth_ok = result.get('valid', False)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_init:UIInitMixin._start_system_services.delayed_system_check", _diag_exc, "warning")
             self._readiness['auth'] = auth_ok
             if auth_ok:
-                self.root.after(0, lambda: self.log("  [2/7] ✅ 授权认证通过"))
+                self.ui_call(lambda: self.log("  [2/7] ✅ 授权认证通过"))
             else:
-                self.root.after(0, lambda: self.log("  [2/7] ❌ 授权认证未通过（请先登录或激活软件）"))
+                self.ui_call(lambda: self.log("  [2/7] ❌ 授权认证未通过（请先登录或激活软件）"))
 
             self.system_check()
             self._readiness['dependencies'] = True
-            self.root.after(0, lambda: self.log("  [3/7] ✅ 系统依赖项检查完成"))
+            self.ui_call(lambda: self.log("  [3/7] ✅ 系统依赖项检查完成"))
 
             cloud_img = getattr(self, '_cloud_img_enabled', False)
             cloud_llm = getattr(self, '_cloud_llm_enabled', False)
@@ -742,7 +731,7 @@ class UIInitMixin:
                 self._readiness['sd_api'] = True
                 provider = getattr(self, '_cloud_img_provider', '')
                 model = getattr(self, '_cloud_img_model', '')
-                self.root.after(0, lambda: self.log(f"  [4/7] ✅ 云端图片服务已启用（{provider} / {model}）"))
+                self.ui_call(lambda: self.log(f"  [4/7] ✅ 云端图片服务已启用（{provider} / {model}）"))
             else:
                 # 自动连接本地 SD API
                 try:
@@ -755,11 +744,11 @@ class UIInitMixin:
                             self.sd_api_status_var.set("✅ 已连接")
                         if hasattr(self, 'sd_api_status_label'):
                             self.sd_api_status_label.config(foreground="green")
-                        self.root.after(0, lambda: self.log("  [4/7] ✅ Stable Diffusion API 已连接"))
+                        self.ui_call(lambda: self.log("  [4/7] ✅ Stable Diffusion API 已连接"))
                     else:
-                        self.root.after(0, lambda: self.log("  [4/7] ⚠️ Stable Diffusion API 未连接（本地图片生成不可用，可启用云端生图）"))
+                        self.ui_call(lambda: self.log("  [4/7] ⚠️ Stable Diffusion API 未连接（本地图片生成不可用，可启用云端生图）"))
                 except Exception:
-                    self.root.after(0, lambda: self.log("  [4/7] ⚠️ Stable Diffusion API 未连接（本地图片生成不可用，可启用云端生图）"))
+                    self.ui_call(lambda: self.log("  [4/7] ⚠️ Stable Diffusion API 未连接（本地图片生成不可用，可启用云端生图）"))
 
             self.auto_connect_ollama(silent=True)
             from video_generator.ollama_client import is_ollama_available
@@ -768,13 +757,13 @@ class UIInitMixin:
                 self._readiness['ollama'] = True
                 provider = getattr(self, '_cloud_llm_provider', '')
                 model = getattr(self, '_cloud_llm_model', '')
-                self.root.after(0, lambda: self.log(f"  [5/7] ✅ 云端大模型已启用（{provider} / {model}）"))
+                self.ui_call(lambda: self.log(f"  [5/7] ✅ 云端大模型已启用（{provider} / {model}）"))
             elif ollama_ok:
                 self._readiness['ollama'] = True
                 ollama_model = self.ollama_model_var.get() if hasattr(self, 'ollama_model_var') else ''
-                self.root.after(0, lambda: self.log(f"  [5/7] ✅ Ollama 大模型已连接（{ollama_model}）"))
+                self.ui_call(lambda: self.log(f"  [5/7] ✅ Ollama 大模型已连接（{ollama_model}）"))
             else:
-                self.root.after(0, lambda: self.log("  [5/7] ⚠️ 大模型服务未连接（本地分镜不可用，可启用云端大模型）"))
+                self.ui_call(lambda: self.log("  [5/7] ⚠️ 大模型服务未连接（本地分镜不可用，可启用云端大模型）"))
 
             import shutil
             ffmpeg_found = False
@@ -784,9 +773,9 @@ class UIInitMixin:
                 ffmpeg_found = True
             self._readiness['ffmpeg'] = ffmpeg_found
             if ffmpeg_found:
-                self.root.after(0, lambda: self.log("  [6/7] ✅ FFmpeg 音视频工具已就绪"))
+                self.ui_call(lambda: self.log("  [6/7] ✅ FFmpeg 音视频工具已就绪"))
             else:
-                self.root.after(0, lambda: self.log("  [6/7] ⚠️ FFmpeg 未找到（视频合成不可用）"))
+                self.ui_call(lambda: self.log("  [6/7] ⚠️ FFmpeg 未找到（视频合成不可用）"))
 
             whisper_model_dir = os.path.join(getattr(self, 'base_dir', ''), 'whisper_models')
             has_whisper = False
@@ -800,14 +789,14 @@ class UIInitMixin:
             if cloud_asr:
                 provider = getattr(self, '_cloud_asr_provider', '')
                 model = getattr(self, '_cloud_asr_model', '')
-                self.root.after(0, lambda: self.log(f"  [7/7] ✅ 云端语音识别已启用（{provider} / {model}）"))
+                self.ui_call(lambda: self.log(f"  [7/7] ✅ 云端语音识别已启用（{provider} / {model}）"))
             elif has_whisper:
                 whisper_name = self.whisper_model_var.get() if hasattr(self, 'whisper_model_var') else 'large-v3-turbo'
-                self.root.after(0, lambda: self.log(f"  [7/7] ✅ Whisper 语音识别模型已就绪（{whisper_name}）"))
+                self.ui_call(lambda: self.log(f"  [7/7] ✅ Whisper 语音识别模型已就绪（{whisper_name}）"))
             else:
-                self.root.after(0, lambda: self.log("  [7/7] ⚠️ Whisper 模型未下载（本地语音识别不可用，可启用云端ASR）"))
+                self.ui_call(lambda: self.log("  [7/7] ⚠️ Whisper 模型未下载（本地语音识别不可用，可启用云端ASR）"))
 
-            self.root.after(0, self._show_readiness_summary)
+            self.ui_call(self._show_readiness_summary)
 
         threading.Thread(target=delayed_system_check, daemon=True).start()
 
@@ -824,18 +813,18 @@ class UIInitMixin:
                     mgr = LicenseManager()
                     if mgr.license_data:
                         mgr.verify_with_server()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_init:UIInitMixin._start_system_services.api_heartbeat", _diag_exc, "warning")
                 try:
-                    self.root.after(0, self._update_membership_title)
-                    self.root.after(0, self._refresh_auth_status_display)
-                except Exception:
-                    pass
+                    self.ui_call(self._update_membership_title)
+                    self.ui_call(self._refresh_auth_status_display)
+                except Exception as _diag_exc:
+                    log_swallowed("ui_init:UIInitMixin._start_system_services.api_heartbeat", _diag_exc, "debug")
                 # 周期性检测 SD API / Ollama / 后端健康状态
                 try:
                     self._check_api_heartbeat()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_init:UIInitMixin._start_system_services.api_heartbeat", _diag_exc, "warning")
         threading.Thread(target=api_heartbeat, daemon=True).start()
 
     def _show_readiness_summary(self):

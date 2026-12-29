@@ -9,11 +9,12 @@
 
 UI层只负责显示和用户交互，业务逻辑通过 auth_core.LicenseManager 处理。
 """
+from video_generator.diagnostics import log_swallowed
 
 import re
 import threading
 
-from .auth_core import LicenseManager, _get_verify_secret
+from .auth_core import LicenseManager
 
 # tkinter 延迟导入：无GUI环境（如Docker容器）中tkinter不可用
 # 仅在实际需要创建对话框时才导入
@@ -41,25 +42,25 @@ def _bind_entry_context_menu(entry):
     def _paste():
         try:
             entry.delete("sel.first", "sel.last")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:_bind_entry_context_menu._paste", _diag_exc, "debug")
         try:
             entry.insert("insert", entry.clipboard_get())
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:_bind_entry_context_menu._paste", _diag_exc, "debug")
     def _copy():
         try:
             entry.clipboard_clear()
             entry.clipboard_append(entry.get("sel.first", "sel.last"))
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:_bind_entry_context_menu._copy", _diag_exc, "debug")
     def _cut():
         try:
             entry.clipboard_clear()
             entry.clipboard_append(entry.get("sel.first", "sel.last"))
             entry.delete("sel.first", "sel.last")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:_bind_entry_context_menu._cut", _diag_exc, "debug")
     def _select_all():
         entry.select_range(0, tk.END)
         entry.icursor(tk.END)
@@ -141,8 +142,8 @@ class LoginDialog(_get_toplevel_base()):
         try:
             from ctypes import windll
             windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:LoginDialog.__init__", _diag_exc, "warning")
 
         self._setup_styles()
         self._build_ui()
@@ -285,8 +286,8 @@ class LoginDialog(_get_toplevel_base()):
         try:
             if self.winfo_exists():
                 func()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:LoginDialog._safe_call", _diag_exc, "debug")
 
     def _make_entry(self, parent, variable, show=None, placeholder=""):
         if show:
@@ -764,7 +765,7 @@ class LoginDialog(_get_toplevel_base()):
     def _load_saved_credentials(self):
         try:
             mgr = LicenseManager()
-            username, password, save_user, save_pass = (
+            username, password, _save_user, save_pass = (
                 mgr.load_login_credentials()
             )
             if username:
@@ -772,8 +773,8 @@ class LoginDialog(_get_toplevel_base()):
             if save_pass and password:
                 self._save_pass_var.set(True)
                 self._login_password_var.set(password)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:LoginDialog._load_saved_credentials", _diag_exc, "warning")
 
     def _show_reset_dialog(self):
         dialog = PasswordResetDialog(self)
@@ -817,8 +818,8 @@ class PasswordResetDialog(_get_toplevel_base()):
         try:
             from ctypes import windll
             windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:PasswordResetDialog.__init__", _diag_exc, "warning")
 
         self._setup_styles()
         self._build_ui()
@@ -873,8 +874,8 @@ class PasswordResetDialog(_get_toplevel_base()):
         try:
             if self.winfo_exists():
                 func()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:PasswordResetDialog._safe_call", _diag_exc, "debug")
 
     def _make_entry(self, parent, variable, show=None):
         if show:
@@ -1187,8 +1188,8 @@ class PurchaseDialog(_get_toplevel_base()):
         try:
             from ctypes import windll
             windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:PurchaseDialog.__init__", _diag_exc, "warning")
 
         self._selected_plan = None
         self._plan_cards = {}
@@ -1243,8 +1244,8 @@ class PurchaseDialog(_get_toplevel_base()):
         try:
             if self.winfo_exists():
                 func()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_dialogs:PurchaseDialog._safe_call", _diag_exc, "debug")
 
     def _make_entry(self, parent, variable, show=None):
         entry = tk.Entry(
@@ -1568,8 +1569,8 @@ class PurchaseDialog(_get_toplevel_base()):
                         mgr.refresh_license()
                         self.after(0, lambda: self._safe_call(lambda: self._on_payment_confirmed()))
                         return
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auth_dialogs:PurchaseDialog._poll_order_status._check", _diag_exc, "debug")
             # 继续轮询，间隔3秒
             self.after(3000, lambda: self._poll_order_status(order_id, attempt + 1, max_attempts))
 
@@ -1597,82 +1598,3 @@ class PurchaseDialog(_get_toplevel_base()):
             parent=self,
         )
 
-def check_and_show_login(parent=None):
-    _ensure_tkinter()
-    license_mgr = LicenseManager()
-    license_status = license_mgr.check_license()
-
-    # 注册授权撤销/恢复回调，确保管理平台操作能及时通知用户
-    def _on_auth_revoked():
-        """授权被撤销时在主线程通知用户"""
-        try:
-            if parent and hasattr(parent, 'after'):
-                parent.after(0, lambda: _show_auth_revoked_warning(parent))
-        except Exception:
-            pass
-
-    def _on_auth_recovered():
-        """授权恢复时在主线程通知用户"""
-        try:
-            if parent and hasattr(parent, 'after') and hasattr(parent, 'log'):
-                parent.after(0, lambda: parent.log("✅ 授权已恢复，可继续使用"))
-        except Exception:
-            pass
-
-    def _show_auth_revoked_warning(parent_win):
-        """显示授权撤销警告"""
-        try:
-            import tkinter.messagebox as mb
-            mb.showwarning(
-                "授权通知",
-                "您的授权已被管理员撤销，部分功能可能受限。\n\n如有疑问，请联系客服。",
-                parent=parent_win
-            )
-        except Exception:
-            pass
-
-    license_mgr.set_auth_revoked_callback(_on_auth_revoked)
-    license_mgr.set_auth_recovered_callback(_on_auth_recovered)
-
-    # 辅助函数：尝试登录对话框并返回结果
-    def _try_login_dialog():
-        dialog = LoginDialog(parent)
-        dialog.wait_window()
-        if dialog.result:
-            status = license_mgr.check_license()
-            if status["valid"]:
-                license_mgr.start_heartbeat()
-                return status
-            verify_secret = _get_verify_secret()
-            if not verify_secret:
-                return {
-                    "valid": False,
-                    "message": "授权验证组件缺失(.license_verify_key)，请联系客服",
-                }
-            return status
-        return {"valid": False, "message": "用户取消登录"}
-
-    # 主流程
-    if not license_status["valid"]:
-        # 本地授权无效，尝试静默重登录
-        if license_mgr._try_silent_relogin():
-            license_status = license_mgr.check_license()
-            if license_status["valid"]:
-                # 重登录成功，验证服务器
-                if not license_mgr.verify_with_server():
-                    license_status = license_mgr.check_license()
-                    if not license_status["valid"]:
-                        return _try_login_dialog()
-                license_mgr.start_heartbeat()
-                return license_status
-        # 静默重登录失败或授权仍无效，弹出登录框
-        return _try_login_dialog()
-
-    # 本地授权有效，验证服务器
-    if not license_mgr.verify_with_server():
-        license_status = license_mgr.check_license()
-        if not license_status["valid"]:
-            return _try_login_dialog()
-
-    license_mgr.start_heartbeat()
-    return license_status

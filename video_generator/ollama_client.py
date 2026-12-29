@@ -4,6 +4,7 @@
 所有 Ollama 调用必须通过本模块的函数进行，禁止在其他模块直接调用 ollama.chat()
 使用 HTTP API 直接调用，避免 ollama 库版本兼容性问题
 """
+from video_generator.diagnostics import log_swallowed
 
 import re
 import subprocess
@@ -121,43 +122,6 @@ def check_ollama_available():
 _ollama_serve_process = None
 
 
-def get_ollama_process():
-    """获取当前 Ollama 服务进程引用"""
-    return _ollama_serve_process
-
-
-def stop_ollama_serve():
-    """终止 Ollama 服务进程（包括由本程序启动的和已存在的）"""
-    global _ollama_serve_process
-    import os
-
-    if _ollama_serve_process is not None:
-        try:
-            _ollama_serve_process.terminate()
-            _ollama_serve_process.wait(timeout=3)
-        except Exception:
-            try:
-                _ollama_serve_process.kill()
-            except Exception:
-                pass
-        _ollama_serve_process = None
-
-    try:
-        if os.name == 'nt':
-            subprocess.run(
-                ["taskkill", "/f", "/im", "ollama.exe"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-        else:
-            subprocess.run(["pkill", "-f", "ollama"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception:
-        pass
-
-    set_ollama_available(False)
-
-
 _ollama_models_lock = threading.Lock()
 
 
@@ -187,8 +151,8 @@ def get_available_models(force_refresh=False):
                 _ollama_models_cache_time = now
                 set_ollama_available(True)
                 return list(available_models)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ollama_client:get_available_models", _diag_exc, "warning")
 
         return list(_ollama_models_cache) if _ollama_models_cache else []
 
@@ -211,8 +175,8 @@ def restart_ollama_service(log_callback=None):
         else:
             subprocess.run(["pkill", "-f", "ollama"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             time.sleep(2)
-    except Exception:
-        pass
+    except Exception as _diag_exc:
+        log_swallowed("ollama_client:restart_ollama_service", _diag_exc, "warning")
 
     set_ollama_available(False)
     time.sleep(1)
@@ -252,8 +216,8 @@ def try_start_ollama_service():
                 cfg_path = data.get("ollama_path", "")
                 if cfg_path and os.path.exists(cfg_path):
                     ollama_path = cfg_path
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ollama_client:try_start_ollama_service", _diag_exc, "debug")
 
     # 最后尝试常见安装路径
     if not ollama_path:
@@ -290,10 +254,10 @@ def try_start_ollama_service():
                     if response.status_code == 200:
                         set_ollama_available(True)
                         return True
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as _diag_exc:
+                    log_swallowed("ollama_client:try_start_ollama_service", _diag_exc, "warning")
+        except Exception as _diag_exc:
+            log_swallowed("ollama_client:try_start_ollama_service", _diag_exc, "warning")
 
     return False
 
@@ -361,9 +325,6 @@ class LLMConfig:
         options.update(overrides)
         options.pop("description", None)
         return options
-
-    def set_custom_param(self, key, value):
-        self.custom_params[key] = value
 
     def apply_preset(self, preset_name):
         if preset_name in self.PRESETS:
@@ -527,8 +488,8 @@ def call_ollama_model(model_list, system_prompt, user_prompt,
                 error_body = ""
                 try:
                     error_body = response.text[:200]
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ollama_client:call_ollama_model", _diag_exc, "warning")
                 if log_callback:
                     log_callback(f"   ⚠️ 模型 {model} HTTP错误: {response.status_code}")
                     if error_body:
@@ -544,7 +505,7 @@ def call_ollama_model(model_list, system_prompt, user_prompt,
                 if is_gpu_error and model not in gpu_failed_models:
                     gpu_failed_models.add(model)
                     if log_callback:
-                        log_callback(f"      💡 检测到GPU错误，将尝试CPU模式重试")
+                        log_callback("      💡 检测到GPU错误，将尝试CPU模式重试")
                     model_options_cpu = dict(options)
                     model_options_cpu["num_gpu"] = 0
                     try:
@@ -584,8 +545,8 @@ def call_ollama_model(model_list, system_prompt, user_prompt,
                     trunc_mark = " ⚠️截断!" if truncated else ""
                     gen_speed = f"{eval_count/call_elapsed:.1f}" if call_elapsed > 0 and eval_count > 0 else "?"
                     log_callback(f"   🔍 num_predict={actual_num_predict}, num_ctx={actual_num_ctx} | 输入{prompt_eval_count}token, 输出{eval_count}token{trunc_mark} | {call_elapsed:.1f}s ({gen_speed}tok/s)")
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ollama_client:call_ollama_model", _diag_exc, "warning")
 
             if log_callback and len(candidate_models) > 1:
                 log_callback(f"   ✅ 使用模型: {model}")
@@ -594,7 +555,7 @@ def call_ollama_model(model_list, system_prompt, user_prompt,
 
         except requests.exceptions.ConnectionError:
             if log_callback:
-                log_callback(f"   ⚠️ 无法连接 Ollama 服务，尝试自动重连...")
+                log_callback("   ⚠️ 无法连接 Ollama 服务，尝试自动重连...")
             if try_start_ollama_service():
                 try:
                     model_options_retry = dict(options)
@@ -613,8 +574,8 @@ def call_ollama_model(model_list, system_prompt, user_prompt,
                             if log_callback:
                                 log_callback(f"   ✅ 重连成功，使用模型: {model}")
                             return content, model
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ollama_client:call_ollama_model", _diag_exc, "debug")
             continue
         except Exception as e:
             if log_callback:
@@ -680,8 +641,8 @@ def warmup_model(model, log_callback=None):
             error_body = ""
             try:
                 error_body = response.text[:200]
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ollama_client:warmup_model", _diag_exc, "warning")
             is_gpu_error = False
             if error_body:
                 error_lower = error_body.lower()
@@ -691,7 +652,7 @@ def warmup_model(model, log_callback=None):
                         break
             if is_gpu_error:
                 if log_callback:
-                    log_callback(f"   ⚠️ GPU预热失败，尝试CPU模式")
+                    log_callback("   ⚠️ GPU预热失败，尝试CPU模式")
                 warmup_options["num_gpu"] = 0
                 payload_cpu = {
                     "model": model,
@@ -713,8 +674,8 @@ def warmup_model(model, log_callback=None):
                         )
                     if response_cpu.status_code == 200:
                         response = response_cpu
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ollama_client:warmup_model", _diag_exc, "warning")
         if response.status_code == 200:
             try:
                 ps_resp = get_http_session().get(
@@ -733,8 +694,8 @@ def warmup_model(model, log_callback=None):
                                 elif size_total > 0:
                                     log_callback(f"   ⚠️ 模型运行在CPU上 (内存: {size_total/1024**3:.1f}GB，GPU未使用)")
                             break
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ollama_client:warmup_model", _diag_exc, "warning")
         return response.status_code == 200
     except Exception:
         return False
@@ -774,7 +735,7 @@ def check_model_gpu_status(model, log_callback=None):
                     elif size_total > 0 and size_vram == 0:
                         if log_callback:
                             log_callback(f"   ⚠️ 模型 {model} 完全运行在CPU上 (内存 {size_total/1024**3:.1f}GB)，速度极慢！")
-                            log_callback(f"   💡 建议: 检查GPU驱动或关闭SD WebUI释放VRAM")
+                            log_callback("   💡 建议: 检查GPU驱动或关闭SD WebUI释放VRAM")
                         return False
                     return True
             if log_callback:

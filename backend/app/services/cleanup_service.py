@@ -2,7 +2,7 @@ import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import delete, select, func, text
+from sqlalchemy import delete, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import async_session, engine
@@ -92,10 +92,10 @@ async def run_database_cleanup():
                     for table in vacuum_tables:
                         try:
                             await conn.execute(text(f"VACUUM (ANALYZE) {table}"))
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+                        except Exception as exc:
+                            logger.debug("VACUUM skipped for %s: %s", table, exc)
+            except Exception as exc:
+                logger.debug("VACUUM phase skipped: %s", exc)
 
             logger.info(f"Database cleanup completed: {results}")
             return results

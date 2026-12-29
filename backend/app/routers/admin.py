@@ -12,7 +12,8 @@ from ..models import (
     LicenseType, OrderStatus, LicenseKey, LicenseKeyStatus, PlanType,
     validate_order_status_transition,
 )
-from ..auth import get_current_user, require_admin, hash_password
+from ..auth import require_admin, hash_password
+from ..schemas import _validate_password_strength
 from ..services.license_service import generate_license_key
 
 router = APIRouter(prefix="/api/admin", tags=["管理后台"])
@@ -359,8 +360,7 @@ async def update_user(
             raise HTTPException(status_code=400, detail="请使用修改密码功能修改自己的密码")
         # 验证新密码强度
         try:
-            from ..schemas import UserRegister
-            UserRegister.validate_password_strength.__func__(None, body.password)
+            _validate_password_strength(body.password)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         target_user.hashed_password = hash_password(body.password)
@@ -706,7 +706,7 @@ async def list_trial_codes(
     user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    from datetime import datetime, timedelta, timezone
+    from datetime import datetime, timezone
     
     # 分页查询
     total = await db.scalar(
@@ -1290,27 +1290,44 @@ async def upload_patch(
     user: User = Depends(require_admin),
 ):
     """上传补丁文件到服务器static/patches目录"""
-    if not file.filename.endswith('.zip'):
-        raise HTTPException(status_code=400, detail="只允许上传.zip文件")
-
-    patches_dir = Path(__file__).parent.parent / "static" / "patches"
-    patches_dir.mkdir(parents=True, exist_ok=True)
-
-    file_path = patches_dir / file.filename
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
-
-    # 计算SHA256
     import hashlib
-    sha256 = hashlib.sha256(content).hexdigest()
+    import re
+
+    filename = Path(file.filename or "").name
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.zip", filename) or ".." in filename:
+        raise HTTPException(status_code=400, detail="文件名非法，只允许上传安全的.zip文件")
+
+    patches_dir = (Path(__file__).parent.parent / "static" / "patches").resolve()
+    patches_dir.mkdir(parents=True, exist_ok=True)
+    file_path = (patches_dir / filename).resolve()
+    if file_path.parent != patches_dir:
+        raise HTTPException(status_code=400, detail="非法的上传路径")
+
+    max_size = 200 * 1024 * 1024  # 200MB
+    hasher = hashlib.sha256()
+    total = 0
+    with open(file_path, "wb") as f:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_size:
+                f.close()
+                try:
+                    file_path.unlink()
+                except OSError:
+                    pass
+                raise HTTPException(status_code=413, detail="补丁文件超过200MB限制")
+            hasher.update(chunk)
+            f.write(chunk)
 
     return {
         "success": True,
-        "filename": file.filename,
-        "size": len(content),
-        "sha256": sha256,
-        "url": f"/static/patches/{file.filename}",
+        "filename": filename,
+        "size": total,
+        "sha256": hasher.hexdigest(),
+        "url": f"/static/patches/{filename}",
     }
 
 
@@ -1403,7 +1420,7 @@ async def get_analytics(
 async def list_audit_logs(
     page: int = 1,
     page_size: int = 20,
-    action: str = None,
+    action: Optional[str] = None,
     user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
@@ -1568,7 +1585,8 @@ async def get_user_devices(
                 "id": b.id,
                 "fingerprint": b.fingerprint,
                 "last_seen": b.last_seen.isoformat() if b.last_seen else None,
-                "created_at": b.created_at.isoformat() if b.created_at else None,
+                "created_at": b.bound_at.isoformat() if b.bound_at else None,
+                "bound_at": b.bound_at.isoformat() if b.bound_at else None,
             }
             for b in bindings
         ],

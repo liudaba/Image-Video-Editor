@@ -1,0 +1,29 @@
+# P3.2: 静态检查与类型检查统一配置（CI 与本地共用）
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+exclude = [
+    ".git", "venv", "build", "dist", "tools/legacy", "pyarmor_runtime_000000",
+    "backend/app/static", "output_project", "垃圾桶",
+]
+
+[tool.ruff.lint]
+select = ["F", "E9", "B"]
+ignore = [
+    "B008",  # FastAPI Depends(...) 等框架默认参数调用是标准用法
+    "B904",  # 异常链保留原有 raise 语义，后续逐处治理
+    "B905",  # zip(strict=) 需要 Python 3.10+
+]
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
+check_untyped_defs = false
+follow_imports = "silent"
+# 遗留代码大量使用动态 SQLAlchemy Column 赋值与无注解参数；
+# 先以 ruff 作为阻断门禁，mypy 聚焦于调用签名/属性/返回值等可落地的类型错误。
+disable_error_code = [
+    "assignment", "arg-type", "union-attr", "var-annotated", "operator",
+    "misc", "call-overload", "typeddict-unknown-key",
+]
+exclude = "(?x)(venv|build|dist|tools/legacy|pyarmor_runtime_000000|backend/app/static)"

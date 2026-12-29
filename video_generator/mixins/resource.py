@@ -1,30 +1,18 @@
 """Resource management mixin - cache, thread pool, cleanup, file management."""
+from video_generator.diagnostics import log_swallowed
 import os
 import sys
-import gc
 import json
 import time
-import ctypes
 import threading
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 
 from video_generator.config import Config, get_http_session
 from video_generator.cache import prompt_cache, image_cache, SmartCache
-from video_generator.ollama_client import is_ollama_available, stop_ollama_serve
+from video_generator.ollama_client import is_ollama_available
 
 class ResourceMixin:
-    def _add_to_translation_cache(self, chinese, english):
-        """将新翻译加入动态缓存"""
-        if not hasattr(self, '_translation_cache'):
-            self._translation_cache = {}
-        if len(self._translation_cache) >= 500:
-            keys = list(self._translation_cache.keys())
-            for k in keys[:100]:
-                del self._translation_cache[k]
-        self._translation_cache[chinese] = english
-    
-
     def init_state_manager(self):
         """初始化状态管理器"""
         self.state_manager = {
@@ -93,11 +81,6 @@ class ResourceMixin:
         else:
             self._general_cache.clear()
 
-    def get_cache_stats(self):
-        """获取缓存统计信息"""
-        return self._general_cache.get_stats()
-    
-
     _last_unload_time = 0
     _last_unload_success = True  # 上次卸载是否成功
     _UNLOAD_COOLDOWN = 5
@@ -139,8 +122,8 @@ class ResourceMixin:
                                     json={"model": model_name, "keep_alive": 0, "stream": False},
                                     timeout=unload_timeout
                                 )
-                            except Exception:
-                                pass
+                            except Exception as _diag_exc:
+                                log_swallowed("resource:ResourceMixin._unload_ollama_models", _diag_exc, "debug")
                     if loaded_models:
                         released = False
                         for attempt in range(poll_max):
@@ -161,8 +144,8 @@ class ResourceMixin:
                             import torch
                             if torch.cuda.is_available():
                                 torch.cuda.empty_cache()
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("resource:ResourceMixin._unload_ollama_models", _diag_exc, "debug")
                         if released:
                             self.log(f"{log_prefix}🧹 Ollama 模型已卸载，GPU 显存已释放")
                             self._last_unload_success = True
@@ -183,8 +166,8 @@ class ResourceMixin:
                 self.executor.shutdown(wait=False, cancel_futures=True)
             except TypeError:
                 self.executor.shutdown(wait=False)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("resource:ResourceMixin.init_thread_pool", _diag_exc, "debug")
 
         try:
             import psutil
@@ -262,8 +245,8 @@ class ResourceMixin:
                 self.thread_pool_stats['active_threads'] -= 1
                 try:
                     self.thread_pool['tasks'].pop(task_id, None)
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("resource:ResourceMixin.execute_task.run_task", _diag_exc, "warning")
                 with self.task_lock:
                     self.task_running = False
                     self.current_task = None
@@ -278,32 +261,32 @@ class ResourceMixin:
         """公共内部状态清理方法，被 _thorough_cleanup / _release_memory_resources / _reset_project_state 共用"""
         try:
             self.shots_data = []
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "warning")
 
         try:
             if hasattr(self, '_pregenerated_prompts'):
                 delattr(self, '_pregenerated_prompts')
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, '_shot_texts_for_context'):
                 delattr(self, '_shot_texts_for_context')
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, '_pregenerated_understandings_for_context'):
                 delattr(self, '_pregenerated_understandings_for_context')
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, '_pregenerated_prompts_for_context'):
                 delattr(self, '_pregenerated_prompts_for_context')
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, 'state_manager') and isinstance(self.state_manager, dict):
@@ -325,74 +308,61 @@ class ResourceMixin:
                 if 'video' in self.state_manager:
                     self.state_manager['video']['generated'] = False
                     self.state_manager['video']['path'] = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         if reset_audio:
             try:
                 if hasattr(self, 'total_audio_duration'):
                     self.total_audio_duration = 0
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
             try:
                 if hasattr(self, 'audio_path'):
                     self.audio_path = None
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, '_general_cache'):
                 self._general_cache.clear()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, '_translation_cache'):
                 self._translation_cache.clear()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             prompt_cache.clear()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "warning")
 
         try:
             image_cache.clear()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "warning")
 
         try:
             if hasattr(self, 'arv_prompter') and self.arv_prompter is not None:
                 del self.arv_prompter
                 self.arv_prompter = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, 'data_bus') and isinstance(self.data_bus, dict):
                 self.data_bus.clear()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
         try:
             if hasattr(self, 'event_system') and isinstance(self.event_system, dict):
                 self.event_system.clear()
-        except Exception:
-            pass
-
-        try:
-            from video_generator.enhanced_content_recognition import get_enhanced_recognizer
-            recognizer = get_enhanced_recognizer()
-            if recognizer and hasattr(recognizer, 'reset_context'):
-                recognizer.reset_context()
-        except Exception:
-            pass
-
-    def _thorough_cleanup(self):
-        """彻底清理所有分镜脚本数据和缓存 - 确保无残留（含磁盘文件+内存数据）"""
-        self._move_output_to_trash(reason="thorough_cleanup")
-        self._clear_internal_state(reset_audio=True, reset_cache_stats=True)
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin._clear_internal_state", _diag_exc, "debug")
 
     # save_config / load_config 由 UIHandlersMixin 提供（完整版，含云端配置应用）
     # 此处不再重复定义，避免 MRO 覆盖导致云端配置丢失
@@ -400,43 +370,10 @@ class ResourceMixin:
     # _safe_release_whisper_gpu 由 AudioMixin 提供（更完善的版本，含 _whisper_on_gpu 标志管理）
     # 此处不再重复定义，避免 MRO 覆盖导致 GPU 状态不一致
 
-    def _release_memory_resources(self):
-        """只释放内存资源，不删除磁盘文件（用于程序退出时）"""
-        self._safe_release_whisper_gpu()
-        self._clear_internal_state(reset_audio=True, reset_cache_stats=True)
-
-
     def _get_trash_dir(self):
         if getattr(sys, 'frozen', False):
             return os.path.join(os.path.dirname(sys.executable), "trash")
         return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "trash")
-
-    def _move_to_trash(self, file_path, trash_session_dir=None):
-        try:
-            if not os.path.exists(file_path):
-                return False
-            
-            trash_dir = self._get_trash_dir()
-            os.makedirs(trash_dir, exist_ok=True)
-
-            if trash_session_dir is None:
-                timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
-                trash_session_dir = os.path.join(trash_dir, f"cleanup_{timestamp}")
-            os.makedirs(trash_session_dir, exist_ok=True)
-            
-            filename = os.path.basename(file_path)
-            dest = os.path.join(trash_session_dir, filename)
-            if os.path.exists(dest):
-                name, ext = os.path.splitext(filename)
-                dest = os.path.join(trash_session_dir, f"{name}_{int(time.time()*1000)}{ext}")
-            
-            shutil.move(file_path, dest)
-            return True
-        except Exception as e:
-            if hasattr(self, 'log'):
-                self._log_exception(f"⚠️ move to trash failed: {os.path.basename(file_path)}", e)
-            return False
-
 
     def _move_output_to_trash(self, reason="cleanup"):
         moved_count = 0
@@ -446,6 +383,11 @@ class ResourceMixin:
 
             timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime())
             trash_session_dir = os.path.join(trash_dir, f"output_project_{timestamp}")
+            # 同一秒内多次清理时追加序号，避免与已有会话目录冲突
+            _suffix = 1
+            while os.path.exists(trash_session_dir):
+                trash_session_dir = os.path.join(trash_dir, f"output_project_{timestamp}_{_suffix}")
+                _suffix += 1
 
             if not hasattr(self, 'output_dir'):
                 self.log("⚠️ output_dir 未设置，跳过垃圾桶操作")
@@ -503,11 +445,13 @@ class ResourceMixin:
                                     if not os.path.exists(dst_file):
                                         shutil.move(src_file, dst_file)
                                         moved_count += 1
-                            # 尝试删除空的源目录
-                            try:
-                                shutil.rmtree(src, ignore_errors=True)
-                            except Exception:
-                                pass
+                            # 仅清理已空的源目录；若仍有同名冲突文件未移动，必须保留避免数据丢失
+                            for root_dir, _, _ in os.walk(src, topdown=False):
+                                try:
+                                    if not os.listdir(root_dir):
+                                        os.rmdir(root_dir)
+                                except OSError as _diag_exc:
+                                    log_swallowed("resource:ResourceMixin._move_output_to_trash", _diag_exc, "debug")
                         else:
                             shutil.move(src, dst)
                             moved_count += 1
@@ -533,114 +477,13 @@ class ResourceMixin:
                     os.makedirs(self.output_dir, exist_ok=True)
                 if hasattr(self, 'images_dir') and not os.path.exists(self.images_dir):
                     os.makedirs(self.images_dir, exist_ok=True)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("resource:ResourceMixin._move_output_to_trash", _diag_exc, "debug")
 
         return moved_count
 
 
-    def _cleanup_residual_files(self):
-        self._move_output_to_trash(reason="auto_cleanup")
-
-    def _list_trash_sessions(self):
-        trash_dir = self._get_trash_dir()
-        if not os.path.isdir(trash_dir):
-            return []
-        sessions = []
-        for name in sorted(os.listdir(trash_dir), reverse=True):
-            session_path = os.path.join(trash_dir, name)
-            if not os.path.isdir(session_path):
-                continue
-            file_count = 0
-            total_size = 0
-            has_shots = False
-            has_images = False
-            has_video = False
-            for root, dirs, files in os.walk(session_path):
-                for f in files:
-                    fp = os.path.join(root, f)
-                    try:
-                        total_size += os.path.getsize(fp)
-                    except OSError:
-                        pass
-                    file_count += 1
-                    lf = f.lower()
-                    if lf == "shots_data.json":
-                        has_shots = True
-                    elif lf.endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp")):
-                        has_images = True
-                    elif lf.endswith((".mp4", ".avi", ".mkv", ".mov", ".webm")):
-                        has_video = True
-            sessions.append({
-                "name": name,
-                "path": session_path,
-                "file_count": file_count,
-                "total_size": total_size,
-                "has_shots": has_shots,
-                "has_images": has_images,
-                "has_video": has_video,
-            })
-        return sessions
-
-    def _restore_trash_session(self, session_path):
-        if not os.path.isdir(session_path):
-            return False
-        try:
-            output_dir = getattr(self, 'output_dir', None)
-            if not output_dir:
-                return False
-            os.makedirs(output_dir, exist_ok=True)
-            for item in os.listdir(session_path):
-                src = os.path.join(session_path, item)
-                dst = os.path.join(output_dir, item)
-                if os.path.isdir(src):
-                    if os.path.exists(dst):
-                        for sub_root, sub_dirs, sub_files in os.walk(src):
-                            rel = os.path.relpath(sub_root, src)
-                            target_dir = os.path.join(dst, rel)
-                            os.makedirs(target_dir, exist_ok=True)
-                            for sf in sub_files:
-                                sfp = os.path.join(sub_root, sf)
-                                dfp = os.path.join(target_dir, sf)
-                                if not os.path.exists(dfp):
-                                    shutil.copy2(sfp, dfp)
-                    else:
-                        shutil.copytree(src, dst)
-                else:
-                    if not os.path.exists(dst):
-                        shutil.copy2(src, dst)
-            shutil.rmtree(session_path)
-            return True
-        except Exception as e:
-            if hasattr(self, 'log'):
-                self._log_exception("⚠️ restore from trash failed", e)
-            return False
-
-    def _delete_trash_session(self, session_path):
-        if not os.path.isdir(session_path):
-            return False
-        try:
-            shutil.rmtree(session_path)
-            return True
-        except Exception as e:
-            if hasattr(self, 'log'):
-                self._log_exception("⚠️ delete trash session failed", e)
-            return False
-
-    def _empty_trash(self):
-        trash_dir = self._get_trash_dir()
-        if not os.path.isdir(trash_dir):
-            return 0
-        count = 0
-        for name in os.listdir(trash_dir):
-            session_path = os.path.join(trash_dir, name)
-            if os.path.isdir(session_path):
-                try:
-                    shutil.rmtree(session_path)
-                    count += 1
-                except Exception:
-                    pass
-        return count
+    # 垃圾桶列表/恢复/删除/清空方法统一由 UIHandlersMixin 提供（避免 MRO 静默覆盖两套实现）
 
 
     def on_close(self):
@@ -659,8 +502,8 @@ class ResourceMixin:
 
         try:
             self.log("🔄 正在关闭程序...")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "warning")
 
         # 1. 停止所有运行标志
         try:
@@ -670,30 +513,30 @@ class ResourceMixin:
             self._sd_api_connected = False
             if hasattr(self, '_api_heartbeat_event'):
                 self._api_heartbeat_event.set()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 2. 停止心跳（直接用已有实例，避免 LicenseManager() 阻塞）
         try:
             from video_generator.license_manager import LicenseManager
             if LicenseManager._instance is not None:
                 LicenseManager._instance.stop_heartbeat()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "warning")
 
         # 3. 取消定时器
         try:
             if hasattr(self, 'resize_timer') and self.resize_timer:
                 self.root.after_cancel(self.resize_timer)
                 self.resize_timer = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 4. 保存配置
         try:
             self.save_config()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 5. 释放任务锁
         try:
@@ -702,8 +545,8 @@ class ResourceMixin:
                 self.pause_event.set()
                 self.task_queue.clear()
                 self.current_task = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "warning")
 
         # 6. 关闭线程池
         try:
@@ -713,37 +556,55 @@ class ResourceMixin:
                 except TypeError:
                     self.executor.shutdown(wait=False)
                 self.executor = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         try:
             if hasattr(self, 'parallel_prompt_generator') and self.parallel_prompt_generator is not None:
                 self.parallel_prompt_generator.shutdown()
                 self.parallel_prompt_generator = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 7. 终止视频渲染
         try:
             if hasattr(self, 'video_renderer') and self.video_renderer is not None:
                 self.video_renderer.cancel_render()
                 self.video_renderer = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
+
+        # 7.1 释放模型显存（退出模式使用极短超时，避免阻塞关闭）
+        try:
+            if hasattr(self, '_unload_ollama_models'):
+                self._unload_ollama_models(log_prefix="🧹 ", exit_mode=True)
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
+        try:
+            if hasattr(self, '_safe_release_whisper_gpu'):
+                self._safe_release_whisper_gpu()
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 8. 关闭HTTP Session
         try:
             session = get_http_session()
             if session is not None:
                 session.close()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 9. 销毁窗口
         try:
             self.root.destroy()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("resource:ResourceMixin.on_close", _diag_exc, "debug")
 
         # 10. 强制退出
         os._exit(0)

@@ -1,43 +1,14 @@
 """Audio management mixin - Whisper model, audio import/clear."""
+from video_generator.diagnostics import log_swallowed
 import os
 import gc
-import traceback
 import threading
 import tkinter as tk
 from video_generator.mixins.logging import safe_print_exc
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
 
-from video_generator.cache import prompt_cache, image_cache
-from video_generator.config import get_whisper_model_path
 
 class AudioMixin:
-    def preload_whisper_model(self):
-        """预加载Whisper模型 - 仅加载到CPU，使用时再按需移至GPU，节省显存"""
-        try:
-            import whisper
-            
-            whisper_model_size = self.whisper_model_var.get() if hasattr(self, 'whisper_model_var') else "medium"
-            
-            self.log(f"🔄 预加载 Whisper {whisper_model_size} 模型到内存...")
-            local_model = get_whisper_model_path(whisper_model_size)
-            if local_model:
-                self.log(f"   使用本地模型: {local_model}")
-                self.whisper_model = whisper.load_model(local_model, device="cpu")
-            else:
-                self.whisper_model = whisper.load_model(whisper_model_size, device="cpu")
-            self._whisper_model_size = whisper_model_size
-            self.log(f"✅ Whisper {whisper_model_size} 模型预加载完成 (CPU，使用时自动加载到GPU)")
-                
-        except TypeError as e:
-            # Python 3.14+ 与 whisper 包不兼容 (ctypes.CDLL(None) 失败)
-            if "NoneType" in str(e):
-                self.log(f"⚠️ Whisper模型预加载失败: Python 3.14 与当前 whisper 版本不兼容")
-                self.log(f"   解决方案: pip install --upgrade openai-whisper 或降级到 Python 3.12/3.13")
-            else:
-                self.log(f"⚠️ Whisper模型预加载失败: {e}")
-        except Exception as e:
-            self.log(f"⚠️ Whisper模型预加载失败: {e}")
-    
     # =======================================================================
     # 第二部分：设置面板与UI组件 (行 1949-2827)
     # =======================================================================
@@ -61,8 +32,8 @@ class AudioMixin:
             _cuda_available = torch.cuda.is_available()
             if _cuda_available:
                 torch.cuda.synchronize()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("audio:AudioMixin._safe_release_whisper_gpu", _diag_exc, "debug")
 
         if not hasattr(self, 'whisper_model') or self.whisper_model is None:
             return
@@ -72,22 +43,22 @@ class AudioMixin:
             self.whisper_model = None
             self._whisper_on_gpu = False
             self._whisper_model_size = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("audio:AudioMixin._safe_release_whisper_gpu", _diag_exc, "warning")
 
         if not skip_gc:
             try:
                 gc.collect()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("audio:AudioMixin._safe_release_whisper_gpu", _diag_exc, "debug")
 
         if _cuda_available:
             try:
                 import torch
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("audio:AudioMixin._safe_release_whisper_gpu", _diag_exc, "debug")
     
 
     def import_audio(self):
@@ -140,20 +111,17 @@ class AudioMixin:
                         self.task_running = False
                     return
             
-            self.audio_path = file_path
-            self.state_manager['audio']['loaded'] = True
-            self.state_manager['audio']['path'] = file_path
-            
+            # 仅在后台清理成功后才标记音频已加载，避免失败时 UI 状态与实际数据不一致
             self.log("🗑️ 后台清除旧分镜数据...")
             
             if hasattr(self, 'lbl_audio_status'):
                 def update_ui_loading():
                     try:
                         self.lbl_audio_status.config(text=f"加载中: {os.path.basename(file_path)}...")
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("audio:AudioMixin.import_audio.update_ui_loading", _diag_exc, "debug")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui_loading)
+                    self.ui_call(update_ui_loading)
             
             def _import_audio_worker():
                 try:
@@ -170,7 +138,7 @@ class AudioMixin:
                     self.log("✅ 旧数据已清除，新音频将使用全新转录结果")
                     
                     if hasattr(self, 'root') and self.root:
-                        self.root.after(0, self._finish_import_audio, file_path)
+                        self.ui_call(self._finish_import_audio, file_path)
                 except Exception as e:
                     self.log(f"❌ 音频导入后台处理失败: {e}")
                     safe_print_exc()
@@ -181,11 +149,12 @@ class AudioMixin:
             threading.Thread(target=_import_audio_worker, daemon=True, name="ImportAudio").start()
             
         except Exception as e:
+            # 先释放任务锁再弹窗，避免模态弹窗阻塞期间任务状态仍为运行中
+            with self.task_lock:
+                self.task_running = False
             self.log("❌ 音频导入失败，请检查文件格式是否支持")
             messagebox.showerror("错误", "音频导入失败，请检查文件格式是否支持。\n\n支持的格式：MP3、WAV、FLAC、OGG等")
             safe_print_exc()
-            with self.task_lock:
-                self.task_running = False
     
     def _finish_import_audio(self, file_path):
         """完成音频导入的UI更新（在主线程中执行）"""
@@ -196,7 +165,12 @@ class AudioMixin:
             
             if hasattr(self, 'lbl_audio_status'):
                 self.lbl_audio_status.config(text=f"已加载: {os.path.basename(file_path)}")
-            
+
+            self.audio_path = file_path
+            if hasattr(self, 'state_manager') and isinstance(self.state_manager, dict) and 'audio' in self.state_manager:
+                self.state_manager['audio']['loaded'] = True
+                self.state_manager['audio']['path'] = file_path
+
             self.log(f"✅ 音频导入完成: {os.path.basename(file_path)}")
         except Exception as e:
             self.log(f"⚠️ 音频导入UI更新失败: {e}")
@@ -214,8 +188,8 @@ class AudioMixin:
                 if hasattr(self, 'state_manager') and isinstance(self.state_manager, dict):
                     if 'audio' in self.state_manager:
                         self.state_manager['audio']['duration'] = 0
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("audio:AudioMixin._reset_project_state", _diag_exc, "debug")
 
 
     def clear_audio(self):
@@ -248,7 +222,7 @@ class AudioMixin:
                     gc.collect()
                     
                     if hasattr(self, 'root') and self.root:
-                        self.root.after(0, self._finish_clear_audio)
+                        self.ui_call(self._finish_clear_audio)
                 except Exception as e:
                     self.log(f"❌ 音频清除失败: {e}")
                     safe_print_exc()

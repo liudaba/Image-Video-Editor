@@ -76,14 +76,6 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return jwt.encode(to_encode, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
-def decode_token(token: str) -> Optional[dict]:
-    try:
-        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
-        return payload
-    except Exception:
-        return None
-
-
 def decode_access_token(token: str) -> TokenData:
     try:
         payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
@@ -98,6 +90,24 @@ def decode_access_token(token: str) -> TokenData:
 
 
 _memory_rate_limit: dict = {}
+_MEMORY_RATE_LIMIT_LAST_CLEANUP = 0.0
+_MEMORY_RATE_LIMIT_CLEANUP_INTERVAL = 300.0
+
+
+def _cleanup_memory_rate_limit():
+    """清理过期的内存限流记录，防止无界增长导致内存泄漏"""
+    global _MEMORY_RATE_LIMIT_LAST_CLEANUP
+    now = time.time()
+    if now - _MEMORY_RATE_LIMIT_LAST_CLEANUP < _MEMORY_RATE_LIMIT_CLEANUP_INTERVAL:
+        return
+    _MEMORY_RATE_LIMIT_LAST_CLEANUP = now
+    stale = [
+        key for key, entry in _memory_rate_limit.items()
+        if (entry.get("lockout_until") and now >= entry["lockout_until"])
+        or (now - entry.get("first_fail", now) > LOCKOUT_SECONDS)
+    ]
+    for key in stale:
+        _memory_rate_limit.pop(key, None)
 
 
 def _get_max_attempts(identifier: str) -> int:
@@ -108,6 +118,7 @@ def _get_max_attempts(identifier: str) -> int:
 def _memory_rate_limit_check(identifier: str) -> bool:
     """内存限流检查（单进程快速路径）"""
     now = time.time()
+    _cleanup_memory_rate_limit()
     entry = _memory_rate_limit.get(identifier)
     if entry is None:
         return True

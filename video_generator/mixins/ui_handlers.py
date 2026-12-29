@@ -1,4 +1,5 @@
 """UI event handlers mixin - model selection, config, dependencies, etc."""
+from video_generator.diagnostics import log_swallowed
 import os
 import re
 import sys
@@ -26,71 +27,14 @@ from video_generator.ollama_client import (
     is_cloud_llm_active,
     is_cloud_image_active,
 )
-from video_generator.multi_model import llm_optimizer
 from video_generator.app_state import (
     psutil,
     GPUtil,
 )
 
 class UIHandlersMixin:
-    def on_close(self):
-        """窗口关闭事件处理：保存配置、停止心跳、清理资源"""
-        try:
-            # 保存配置
-            if hasattr(self, 'save_config'):
-                self.save_config()
-        except Exception:
-            pass
-
-        try:
-            # 停止心跳
-            from video_generator.license_manager import LicenseManager
-            mgr = LicenseManager()
-            mgr.stop_heartbeat()
-        except Exception:
-            pass
-
-        try:
-            # 释放Whisper模型GPU显存（退出模式，使用极短超时避免阻塞UI关闭）
-            if hasattr(self, '_unload_ollama_models'):
-                self._unload_ollama_models(log_prefix="🧹 ", exit_mode=True)
-        except Exception:
-            pass
-
-        try:
-            if hasattr(self, '_safe_release_whisper_gpu'):
-                self._safe_release_whisper_gpu()
-        except Exception:
-            pass
-
-        try:
-            # 停止渲染进程
-            if hasattr(self, 'renderer') and self.renderer:
-                if hasattr(self.renderer, '_render_process') and self.renderer._render_process:
-                    self.renderer._render_process.terminate()
-        except Exception:
-            pass
-
-        try:
-            # 最终GPU显存清理
-            import torch
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-        except Exception:
-            pass
-
-        try:
-            import gc
-            gc.collect()
-        except Exception:
-            pass
-
-        try:
-            # 销毁窗口
-            if hasattr(self, 'root') and self.root:
-                self.root.destroy()
-        except Exception:
-            pass
+    # on_close 由 ResourceMixin 提供（完整清理流程 + 超时守护），此处不再重复定义，
+    # 否则因 MRO 顺序会覆盖 ResourceMixin.on_close 并引用不存在的 self.renderer。
 
     def _check_api_heartbeat(self):
         """周期性检测API连接状态：SD API / Ollama / 后端健康检查"""
@@ -107,37 +51,37 @@ class UIHandlersMixin:
                             self._sd_api_connected = True
                             self._sd_disconnect_warned = False
                             if hasattr(self, 'sd_api_status_var') and hasattr(self, 'root') and self.root:
-                                self.root.after(0, lambda: self.sd_api_status_var.set("✅ 已连接"))
+                                self.ui_call(lambda: self.sd_api_status_var.set("✅ 已连接"))
                             if hasattr(self, 'sd_api_status_label') and hasattr(self, 'root') and self.root:
-                                self.root.after(0, lambda: self.sd_api_status_label.config(foreground="green"))
+                                self.ui_call(lambda: self.sd_api_status_label.config(foreground="green"))
                             self.log("✅ SD API 已自动连接")
                             if hasattr(self, 'root') and self.root:
-                                self.root.after(0, self._update_model_dropdown)
-                    except Exception:
-                        pass
+                                self.ui_call(self._update_model_dropdown)
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin._check_api_heartbeat", _diag_exc, "debug")
                 else:
                     try:
                         resp = get_http_session().get(f"{sd_api_url}/sdapi/v1/sd-models", timeout=3)
                         if resp.status_code != 200:
                             self._sd_api_connected = False
                             if hasattr(self, 'sd_api_status_var') and hasattr(self, 'root') and self.root:
-                                self.root.after(0, lambda: self.sd_api_status_var.set("❌ 已断开"))
+                                self.ui_call(lambda: self.sd_api_status_var.set("❌ 已断开"))
                             if hasattr(self, 'sd_api_status_label') and hasattr(self, 'root') and self.root:
-                                self.root.after(0, lambda: self.sd_api_status_label.config(foreground="red"))
+                                self.ui_call(lambda: self.sd_api_status_label.config(foreground="red"))
                             if not getattr(self, '_sd_disconnect_warned', False):
                                 self._sd_disconnect_warned = True
                                 self.log("⚠️ SD API 连接已断开")
                     except Exception:
                         self._sd_api_connected = False
                         if hasattr(self, 'sd_api_status_var') and hasattr(self, 'root') and self.root:
-                            self.root.after(0, lambda: self.sd_api_status_var.set("❌ 已断开"))
+                            self.ui_call(lambda: self.sd_api_status_var.set("❌ 已断开"))
                         if hasattr(self, 'sd_api_status_label') and hasattr(self, 'root') and self.root:
-                            self.root.after(0, lambda: self.sd_api_status_label.config(foreground="red"))
+                            self.ui_call(lambda: self.sd_api_status_label.config(foreground="red"))
                         if not getattr(self, '_sd_disconnect_warned', False):
                             self._sd_disconnect_warned = True
                             self.log("⚠️ SD API 连接已断开")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._check_api_heartbeat", _diag_exc, "debug")
 
         # 2. Ollama 连接检测
         try:
@@ -155,8 +99,8 @@ class UIHandlersMixin:
                         if not getattr(self, '_ollama_disconnect_warned', False):
                             self._ollama_disconnect_warned = True
                             self.log("⚠️ Ollama服务已断开")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._check_api_heartbeat", _diag_exc, "debug")
 
         # 3. 后端 API 健康检查
         try:
@@ -191,8 +135,8 @@ class UIHandlersMixin:
                     if not silent:
                         self.log("☁️ 云端大模型已启用，无需连接本地Ollama")
                     return
-            except ImportError:
-                pass
+            except ImportError as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin.auto_connect_ollama", _diag_exc, "debug")
 
             if check_ollama_available():
                 set_ollama_available(True)
@@ -215,7 +159,7 @@ class UIHandlersMixin:
                 self.log("❌ Ollama服务自动启动失败")
             self.update_model_list()
             if not silent:
-                self.root.after(0, lambda: messagebox.showwarning(
+                self.ui_call(lambda: messagebox.showwarning(
                     "Ollama服务未连接",
                     "Ollama大模型服务未运行，且自动启动失败！\n\n"
                     "分镜生成和提示词生成需要Ollama服务支持。\n\n"
@@ -228,7 +172,7 @@ class UIHandlersMixin:
                 safe_print_exc()
             self.update_model_list()
             if not silent:
-                self.root.after(0, lambda: messagebox.showwarning(
+                self.ui_call(lambda: messagebox.showwarning(
                     "Ollama服务异常",
                     "Ollama服务连接异常，无法与Ollama通信。\n\n"
                     "分镜生成和提示词生成需要Ollama服务支持。\n\n"
@@ -251,8 +195,8 @@ class UIHandlersMixin:
                         gpu_mem = float(parts[1]) / 1024
                         self._gpu_info = f"{gpu_name} ({gpu_mem:.1f}GB, CUDA)"
                         return
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._detect_gpu_info_async._detect", _diag_exc, "warning")
             try:
                 result = subprocess.run(
                     ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
@@ -261,8 +205,8 @@ class UIHandlersMixin:
                 if result.returncode == 0 and result.stdout.strip():
                     gpu_name = result.stdout.strip().split("\n")[0].strip()
                     self._gpu_info = f"{gpu_name} (CUDA)"
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._detect_gpu_info_async._detect", _diag_exc, "warning")
         threading.Thread(target=_detect, daemon=True).start()
     
 
@@ -300,8 +244,8 @@ class UIHandlersMixin:
                         if name and size_bytes:
                             gb = size_bytes / (1024 ** 3)
                             _api_model_sizes[name] = f"{gb:.1f}GB"
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin.update_model_list", _diag_exc, "warning")
         
         def get_model_label(model_name):
             if model_name in _api_model_sizes:
@@ -394,8 +338,8 @@ class UIHandlersMixin:
                 self._sync_all_settings()
                 self.save_config()
                 self._print_current_settings()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin.toggle_advanced_settings", _diag_exc, "debug")
             self.advanced_window.destroy()
             self.advanced_window = None
         else:
@@ -535,8 +479,8 @@ class UIHandlersMixin:
                 print(f"  🎨 云端生图: 未启用（使用本地SD API）")
             print("━" * 50)
             print("")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._print_current_settings", _diag_exc, "debug")
 
 
     def _on_advanced_window_close(self):
@@ -545,22 +489,11 @@ class UIHandlersMixin:
             self._sync_all_settings()
             self.save_config()
             self._print_current_settings()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._on_advanced_window_close", _diag_exc, "debug")
         if self.advanced_window and self.advanced_window.winfo_exists():
             self.advanced_window.destroy()
         self.advanced_window = None
-    
-
-    def toggle_model_dropdown(self):
-        """刷新Ollama模型列表"""
-        self.update_model_list()
-
-
-    def select_ollama_model(self, model):
-        """选择Ollama模型（兼容旧调用）"""
-        self.ollama_model_var.set(model)
-        self.log(f"✅ 已选择Ollama模型: {model}")
     
 
     def on_llm_config_changed(self, event=None):
@@ -570,21 +503,12 @@ class UIHandlersMixin:
             self.log(f"🎯 大模型配置已切换: {preset}")
             self.log(f"   参数: temperature={LLMConfig.PRESETS[preset].get('temperature')}, top_p={LLMConfig.PRESETS[preset].get('top_p')}")
             
-            # 显示优化建议
-            suggestions = llm_optimizer.suggest_optimization()
-            for suggestion in suggestions:
-                self.log(f"   💡 {suggestion}")
+            # 显示当前预设的优化要点（由 LLMConfig.PRESETS 驱动，无需独立优化模块）
+            preset_cfg = LLMConfig.PRESETS[preset]
+            self.log(f"   💡 当前预设优化要点: temperature={preset_cfg.get('temperature')}, top_p={preset_cfg.get('top_p')}")
         else:
             self.log(f"⚠️ 未知配置模式: {preset}")
     
-    
-
-    def select_transition(self, transition):
-        """选择视频过渡模式"""
-        self.transition_var.set(transition)
-        self.transition_dropdown_frame.pack_forget()
-        self.transition_dropdown_visible = False
-        self.log(f"✅ 已选择过渡模式: {transition}")
     
 
     def toggle_style_dropdown(self):
@@ -611,8 +535,8 @@ class UIHandlersMixin:
             if hasattr(self, 'min_shot_duration_var') and hasattr(self, '_min_shot_label'):
                 val = self.min_shot_duration_var.get()
                 self._min_shot_label.config(text=f"{val:.1f}s")
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._update_min_shot_label", _diag_exc, "debug")
     
 
     _PROGRESS_THROTTLE_SEC = 0.3
@@ -630,13 +554,13 @@ class UIHandlersMixin:
                 if hasattr(self, 'progress_var') and progress is not None:
                     self.progress_var.set(progress)
                 self._last_progress_time = time.time()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin.update_task_progress._update", _diag_exc, "debug")
 
         if hasattr(self, 'root') and self.root:
             _is_critical = any(kw in message for kw in ['取消', '失败', '错误', '完成', '就绪'])
             if _is_critical:
-                self.root.after(0, _update)
+                self.ui_call(_update)
             else:
                 elapsed = now - self._last_progress_time
                 delay = max(0, int((self._PROGRESS_THROTTLE_SEC - elapsed) * 1000))
@@ -814,13 +738,13 @@ class UIHandlersMixin:
         try:
             if hasattr(self, 'min_shot_duration_var'):
                 self.MIN_SHOT_DURATION = self.min_shot_duration_var.get()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._sync_all_settings", _diag_exc, "debug")
         # 同步云端配置到运行时模块（_apply_cloud_llm_config内部同时处理LLM/ASR/Image）
         try:
             self._apply_cloud_llm_config()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._sync_all_settings", _diag_exc, "debug")
 
     def check_sd_api_connection(self, silent=False):
         """连接 SD API - 在子线程中执行，避免阻塞UI
@@ -842,7 +766,7 @@ class UIHandlersMixin:
             result = self._check_sd_api_impl(silent=False)
             # 在主线程中显示结果
             if hasattr(self, 'root') and self.root:
-                self.root.after(0, lambda: self._show_sd_api_result(result))
+                self.ui_call(lambda: self._show_sd_api_result(result))
         
         threading.Thread(target=check_in_thread, daemon=True).start()
     
@@ -864,12 +788,12 @@ class UIHandlersMixin:
                                 if current and current not in models:
                                     models.append(current)
                             self.model_combo['values'] = models
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("ui_handlers:UIHandlersMixin._async_update_sd_models._fetch_and_update.update_ui", _diag_exc, "warning")
                     if hasattr(self, 'root') and self.root:
-                        self.root.after(0, update_ui)
-            except Exception:
-                pass
+                        self.ui_call(update_ui)
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._async_update_sd_models._fetch_and_update", _diag_exc, "debug")
         
         thread = threading.Thread(target=_fetch_and_update, daemon=True)
         thread.start()
@@ -904,11 +828,11 @@ class UIHandlersMixin:
                         if hasattr(self, '_model_refresh_btn'):
                             self._model_refresh_btn.config(state='normal')
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui)
+                    self.ui_call(update_ui)
             except Exception as e:
                 self.log(f"⚠️ 刷新模型列表失败: {str(e)[:60]}")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, lambda: self._model_refresh_btn.config(state='normal') if hasattr(self, '_model_refresh_btn') else None)
+                    self.ui_call(lambda: self._model_refresh_btn.config(state='normal') if hasattr(self, '_model_refresh_btn') else None)
         
         thread = threading.Thread(target=_do_refresh, daemon=True)
         thread.start()
@@ -950,12 +874,12 @@ class UIHandlersMixin:
                             if current and current not in models:
                                 models.append(current)
                             self.model_combo['values'] = models
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin._update_model_dropdown._do_update.update_ui", _diag_exc, "warning")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui)
-            except Exception:
-                pass
+                    self.ui_call(update_ui)
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._update_model_dropdown._do_update", _diag_exc, "debug")
 
         threading.Thread(target=_do_update, daemon=True).start()
     
@@ -986,103 +910,6 @@ class UIHandlersMixin:
         text = text.strip()
         
         return text
-    
-    
-
-    def _get_translation_from_dict(self, word):
-        """从字典获取翻译（支持动态扩展）"""
-        # 核心常用词汇（高频词，优先加载）
-        core_translations = {
-            # === 城市/地点 ===
-            '东京': 'Tokyo', '北京': 'Beijing', '上海': 'Shanghai', '纽约': 'New York',
-            '伦敦': 'London', '巴黎': 'Paris', '首尔': 'Seoul', '大阪': 'Osaka',
-            
-            # === 人物/性别 ===
-            '女性': 'woman', '男性': 'man', '年轻人': 'young people', '老人': 'elderly',
-            '儿童': 'children', '学生': 'student', '工人': 'worker',
-            
-            # === 经济/社会 ===
-            '零工经济': 'gig economy', '社会问题': 'social issues', '房租': 'rent',
-            '物价': 'price', '低薪': 'low salary', '失业': 'unemployment',
-            '经济': 'economy', '市场': 'market',
-            
-            # === 科技/互联网 ===
-            '社交软件': 'social media', '互联网': 'internet', '智能手机': 'smartphone',
-            '人工智能': 'AI',
-            
-            # === 生活/文化 ===
-            '饮食': 'food', '时尚': 'fashion', '娱乐': 'entertainment', '旅游': 'travel',
-            '教育': 'education', '医疗': 'medical', '健康': 'health',
-            
-            # === 政治/国际 ===
-            '政府': 'government', '政策': 'policy', '战争': 'war', '和平': 'peace', '冲突': 'conflict',
-        }
-        
-        # 先查核心字典
-        if word in core_translations:
-            return core_translations[word]
-        
-        # 再查动态缓存（运行时学习的词汇）
-        if hasattr(self, '_translation_cache'):
-            return self._translation_cache.get(word)
-        
-        return None
-    
-
-    def _split_by_words_with_punctuation(self, words, sentence_endings):
-        """使用词级时间戳精确切分句子，确保音画同步
-        
-        Args:
-            words: 词列表，每个词包含 'word', 'start', 'end'
-            sentence_endings: 句子结束标点的正则表达式
-        
-        Returns:
-            切分后的片段列表
-        """
-        
-        if not words:
-            return []
-        
-        sentences = []
-        current_sentence_words = []
-        
-        for word_info in words:
-            word = word_info.get('word', '').strip()
-            if not word:
-                continue
-            
-            current_sentence_words.append(word_info)
-            
-            # 检查是否句子结束
-            if re.search(sentence_endings, word):
-                if current_sentence_words:
-                    # 构建新片段，使用精确的词时间戳
-                    sentence_text = ''.join([w.get('word', '') for w in current_sentence_words])
-                    sentence_start = current_sentence_words[0].get('start', 0)
-                    sentence_end = current_sentence_words[-1].get('end', 0)
-                    
-                    sentences.append({
-                        'text': sentence_text.strip(),
-                        'start': sentence_start,
-                        'end': sentence_end,
-                        'words': current_sentence_words
-                    })
-                    current_sentence_words = []
-        
-        # 处理剩余的词
-        if current_sentence_words:
-            sentence_text = ''.join([w.get('word', '') for w in current_sentence_words])
-            sentence_start = current_sentence_words[0].get('start', 0)
-            sentence_end = current_sentence_words[-1].get('end', 0)
-            
-            sentences.append({
-                'text': sentence_text.strip(),
-                'start': sentence_start,
-                'end': sentence_end,
-                'words': current_sentence_words
-            })
-        
-        return sentences
     
     
 
@@ -1159,7 +986,7 @@ class UIHandlersMixin:
             for dep, install_cmd in missing_core:
                 msg += f"- {dep}: {install_cmd}\n"
             if hasattr(self, 'root') and self.root:
-                self.root.after(0, lambda: messagebox.showwarning("警告", msg))
+                self.ui_call(lambda: messagebox.showwarning("警告", msg))
             return False
         else:
             return True
@@ -1214,10 +1041,10 @@ class UIHandlersMixin:
                                         self.gpu_label.config(text=f"{_gpu:.1f}%")
                                     if hasattr(self, 'memory_detail_label') and self.memory_detail_label.winfo_exists():
                                         self.memory_detail_label.config(text=_mem_d)
-                                except tk.TclError:
-                                    pass
+                                except tk.TclError as _diag_exc:
+                                    log_swallowed("ui_handlers:UIHandlersMixin.monitor_performance._update_perf_ui", _diag_exc, "debug")
                             if hasattr(self, 'root') and self.root:
-                                self.root.after(0, _update_perf_ui)
+                                self.ui_call(_update_perf_ui)
                     except tk.TclError:
                         break
                     
@@ -1226,8 +1053,8 @@ class UIHandlersMixin:
                     self._perf_monitor_interval = 2.0 if getattr(self, "task_running", False) else 5.0
                 
                 time.sleep(self._perf_monitor_interval)  # 智能间隔：空闲5s，任务中2s
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin.monitor_performance", _diag_exc, "debug")
 
 
     def system_check(self):
@@ -1244,8 +1071,8 @@ class UIHandlersMixin:
                 subprocess.Popen(['open', path])
             else:
                 subprocess.Popen(['xdg-open', path])
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._open_folder", _diag_exc, "warning")
 
 
     def open_output_folder(self):
@@ -1365,8 +1192,8 @@ class UIHandlersMixin:
         if hasattr(self, '_trash_window') and self._trash_window:
             try:
                 self._trash_window.destroy()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._on_trash_window_close", _diag_exc, "debug")
             self._trash_window = None
 
     def _on_trash_select(self, event=None):
@@ -1534,8 +1361,8 @@ class UIHandlersMixin:
                     fp = os.path.join(root, f)
                     try:
                         total_size += os.path.getsize(fp)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin._list_trash_sessions", _diag_exc, "warning")
                     file_count += 1
                     lf = f.lower()
                     if lf == "shots_data.json":
@@ -1569,6 +1396,8 @@ class UIHandlersMixin:
             os.makedirs(output_dir, exist_ok=True)
 
             restored = 0
+            skipped = 0
+            failed = 0
             for root, dirs, files in os.walk(session_path):
                 for f in files:
                     src = os.path.join(root, f)
@@ -1578,21 +1407,43 @@ class UIHandlersMixin:
                     dst_dir = os.path.dirname(dst)
                     os.makedirs(dst_dir, exist_ok=True)
                     if os.path.exists(dst):
-                        # 同名文件不覆盖
+                        # 同名文件不覆盖，保留在垃圾桶中
+                        skipped += 1
                         continue
                     try:
                         shutil.copy2(src, dst)
                         restored += 1
+                        try:
+                            os.remove(src)
+                        except OSError as _diag_exc:
+                            log_swallowed("ui_handlers:UIHandlersMixin._restore_trash_session", _diag_exc, "debug")
                     except Exception as e:
+                        failed += 1
                         self._log_exception(f"⚠️ 恢复文件失败: {f}", e)
 
-            # 恢复成功后删除垃圾桶中的会话
-            if restored > 0:
+            # 只清理已经变空的目录，保留未恢复（同名/失败）的文件
+            if restored > 0 and skipped == 0 and failed == 0:
                 try:
                     shutil.rmtree(session_path, ignore_errors=True)
-                except Exception:
-                    pass
-            self.log(f"✅ 已恢复 {restored} 个文件到 output_project")
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin._restore_trash_session", _diag_exc, "debug")
+            else:
+                for root, dirs, files in os.walk(session_path, topdown=False):
+                    if not os.listdir(root):
+                        try:
+                            os.rmdir(root)
+                        except OSError as _diag_exc:
+                            log_swallowed("ui_handlers:UIHandlersMixin._restore_trash_session", _diag_exc, "debug")
+
+            if restored == 0:
+                if skipped > 0:
+                    self.log(f"⚠️ 未恢复任何文件：{skipped} 个同名文件已存在，保留在垃圾桶中")
+                elif failed > 0:
+                    self.log(f"❌ 恢复失败：{failed} 个文件复制出错")
+                else:
+                    self.log("⚠️ 垃圾桶会话为空，无可恢复文件")
+                return False
+            self.log(f"✅ 已恢复 {restored} 个文件到 output_project" + (f"（跳过 {skipped} 个同名文件）" if skipped else ""))
             return True
         except Exception as e:
             self._log_exception("⚠️ 恢复文件失败", e)
@@ -1621,11 +1472,11 @@ class UIHandlersMixin:
                 try:
                     shutil.rmtree(path, ignore_errors=True)
                     count += 1
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin._empty_trash", _diag_exc, "debug")
         return count
 
-    def _format_size(size_bytes):
+    def _format_size(self, size_bytes):
         if size_bytes < 1024:
             return f"{size_bytes} B"
         elif size_bytes < 1024 * 1024:
@@ -1644,10 +1495,10 @@ class UIHandlersMixin:
                         self.txt_log.delete(1.0, tk.END)
                         if hasattr(self, '_log_line_count'):
                             self._log_line_count = 0
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin.clear_log.update_ui", _diag_exc, "debug")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui)
+                    self.ui_call(update_ui)
         except Exception:
             safe_print_exc()
 
@@ -1866,8 +1717,8 @@ class UIHandlersMixin:
                     elif selected_display in self._asr_model_ids:
                         # selected_display是模型ID（旧格式），直接使用
                         self._cloud_selected_asr_model_id = selected_display
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._on_asr_model_changed", _diag_exc, "warning")
 
     def _update_asr_model_dropdown(self):
         """初始化ASR模型下拉菜单"""
@@ -1962,8 +1813,8 @@ class UIHandlersMixin:
                     if model_display in model_names:
                         idx = model_names.index(model_display)
                         model = self._asr_model_ids[idx]
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin._test_cloud_asr_connection", _diag_exc, "warning")
             if not model:
                 model = ASR_PROVIDER_CONFIG.get(provider_id, {}).get("default_model", "whisper-1")
             custom_url = self.cloud_asr_custom_url_var.get().strip()
@@ -2005,7 +1856,7 @@ class UIHandlersMixin:
                     self.btn_test_cloud_asr.config(state='normal')
 
             if hasattr(self, 'root') and self.root:
-                self.root.after(0, _update_ui)
+                self.ui_call(_update_ui)
 
         threading.Thread(target=_do_test, daemon=True).start()
 
@@ -2082,7 +1933,7 @@ class UIHandlersMixin:
                     self.btn_test_cloud.config(state='normal')
             
             if hasattr(self, 'root') and self.root:
-                self.root.after(0, _update_ui)
+                self.ui_call(_update_ui)
         
         threading.Thread(target=_do_test, daemon=True).start()
 
@@ -2118,8 +1969,8 @@ class UIHandlersMixin:
                 self.cloud_image_model_var.set(model_names[idx])
             else:
                 self.cloud_image_model_var.set(default_model)
-        except ImportError:
-            pass
+        except ImportError as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._on_cloud_image_provider_changed", _diag_exc, "debug")
 
 
     def _on_cloud_image_model_changed(self, event=None):
@@ -2285,7 +2136,7 @@ class UIHandlersMixin:
                     self.btn_test_cloud_image.config(state='normal')
 
             if hasattr(self, 'root') and self.root:
-                self.root.after(0, _update_ui)
+                self.ui_call(_update_ui)
 
         threading.Thread(target=_do_test, daemon=True).start()
 
@@ -2318,8 +2169,8 @@ class UIHandlersMixin:
                 if model_display in model_names:
                     idx = model_names.index(model_display)
                     model = self._cloud_model_ids[idx]
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin._apply_cloud_llm_config", _diag_exc, "warning")
         if not model:
             model = PROVIDER_CONFIG.get(provider_id, {}).get("default_model", "deepseek-chat")
         custom_url = self.cloud_llm_custom_url_var.get().strip() if hasattr(self, 'cloud_llm_custom_url_var') else ""
@@ -2362,8 +2213,8 @@ class UIHandlersMixin:
                     if asr_model_display in model_names:
                         idx = model_names.index(asr_model_display)
                         asr_model = self._asr_model_ids[idx]
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin._apply_cloud_llm_config", _diag_exc, "warning")
             if not asr_model:
                 asr_model = ASR_PROVIDER_CONFIG.get(asr_provider_id, {}).get("default_model", "whisper-1")
             asr_custom_url = self.cloud_asr_custom_url_var.get().strip() if hasattr(self, 'cloud_asr_custom_url_var') else ""
@@ -2381,8 +2232,8 @@ class UIHandlersMixin:
                 "model": asr_model,
                 "custom_base_url": asr_custom_url,
             })
-        except ImportError:
-            pass
+        except ImportError as _diag_exc:
+            log_swallowed("ui_handlers:UIHandlersMixin._apply_cloud_llm_config", _diag_exc, "debug")
 
         try:
             from video_generator.cloud_image_client import set_cloud_image_config, IMAGE_PROVIDER_CONFIG
@@ -2408,8 +2259,8 @@ class UIHandlersMixin:
                     if img_model_display in model_names:
                         idx = model_names.index(img_model_display)
                         img_model = self._cloud_img_model_ids[idx]
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin._apply_cloud_llm_config", _diag_exc, "warning")
             if not img_model:
                 img_model = IMAGE_PROVIDER_CONFIG.get(img_provider_id, {}).get("default_model", "")
             img_custom_url = self.cloud_image_custom_url_var.get().strip() if hasattr(self, 'cloud_image_custom_url_var') else ""
@@ -2452,17 +2303,17 @@ class UIHandlersMixin:
     def _on_cloud_llm_toggle_ui(self, *args):
         """云端LLM启用状态变化时，更新本地模型面板的可用性"""
         if hasattr(self, 'root') and self.root:
-            self.root.after(0, self._update_local_model_panel_state)
+            self.ui_call(self._update_local_model_panel_state)
 
     def _on_cloud_asr_toggle_ui(self, *args):
         """云端ASR启用状态变化时，更新Whisper模型选择器的可用性"""
         if hasattr(self, 'root') and self.root:
-            self.root.after(0, self._update_local_model_panel_state)
+            self.ui_call(self._update_local_model_panel_state)
 
     def _on_cloud_image_toggle_ui(self, *args):
         """云端生图启用状态变化时，更新本地SD面板的可用性"""
         if hasattr(self, 'root') and self.root:
-            self.root.after(0, self._update_local_model_panel_state)
+            self.ui_call(self._update_local_model_panel_state)
 
     def _update_local_model_panel_state(self):
         """根据云端模式状态，启用/禁用本地模型预选面板中的各项"""
@@ -2528,9 +2379,9 @@ class UIHandlersMixin:
                         self.txt_script.delete(1.0, tk.END)
                         self.txt_script.insert(tk.END, "# 分镜脚本将在此显示\n")
                     except Exception as e:
-                        pass
+                        log_swallowed("ui_handlers:UIHandlersMixin.clear_script.update_ui", e, "debug")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui)
+                    self.ui_call(update_ui)
             
             self.log("✅ 脚本清除完成")
         except Exception as e:
@@ -2771,29 +2622,29 @@ class UIHandlersMixin:
                 # 同步云端配置到运行时模块（_apply_cloud_llm_config内部同时处理LLM/ASR/Image）
                 try:
                     self._apply_cloud_llm_config()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_handlers:UIHandlersMixin.load_config", _diag_exc, "debug")
                 
                 # 配置加载后同步云端模型下拉菜单
                 if hasattr(self, '_update_cloud_model_dropdown'):
                     try:
                         self._update_cloud_model_dropdown()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin.load_config", _diag_exc, "warning")
                 
                 # 配置加载后同步ASR模型下拉菜单
                 if hasattr(self, '_update_asr_model_dropdown'):
                     try:
                         self._update_asr_model_dropdown()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin.load_config", _diag_exc, "warning")
                 
                 # 配置加载后同步生图模型下拉菜单
                 if hasattr(self, '_update_cloud_image_model_dropdown'):
                     try:
                         self._update_cloud_image_model_dropdown()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("ui_handlers:UIHandlersMixin.load_config", _diag_exc, "warning")
                 
                 self.log(f"✅ 配置加载完成")
                 self._print_current_settings()
@@ -2813,8 +2664,8 @@ class UIHandlersMixin:
             try:
                 with open(self.config_file, 'r', encoding='utf-8') as f:
                     existing_config = json.load(f)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin.save_config", _diag_exc, "debug")
             
             _w, _h = validate_image_size(self.width_var.get(), self.height_var.get())
             config = {
@@ -2874,8 +2725,8 @@ class UIHandlersMixin:
                 sig_path = self.config_file + ".sig"
                 with open(sig_path, 'w', encoding='utf-8') as sf:
                     sf.write(sig)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("ui_handlers:UIHandlersMixin.save_config", _diag_exc, "warning")
             
             self.log("✅ 配置保存完成")
         except Exception as e:

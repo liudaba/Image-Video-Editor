@@ -12,7 +12,7 @@ import os
 # 确保可以导入 app 模块
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from app.database import engine, async_session
+from app.database import engine, async_session, init_db as init_schema
 from app.models import Base, User, License, LicenseType, PlanType
 from app.config import settings
 from app.auth import hash_password
@@ -20,9 +20,8 @@ from sqlalchemy import select
 
 
 async def init():
-    # 1. 创建所有表
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    # 1. 创建所有表（复用 advisory lock，避免多 worker/多进程并发 DDL 冲突）
+    await init_schema()
     print("✅ 数据库表结构已就绪")
 
     # 2. 创建管理员账号

@@ -7,7 +7,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Union
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func
+from sqlalchemy import select
 
 from ..config import settings
 from ..models import License, LicenseKey, User, LicenseKeyStatus, LicenseType, PlanType
@@ -63,7 +63,7 @@ def _get_hmac_signing_key() -> bytes:
                 return _hmac_signing_key
     except FileNotFoundError:
         pass
-    return None
+    return None  # type: ignore[return-value]
 
 
 def _make_payload(data: dict) -> bytes:
@@ -79,6 +79,13 @@ def sign_license_data(data: dict) -> tuple:
         from cryptography.hazmat.primitives import hashes
         signature = ecdsa_key.sign(payload, ec.ECDSA(hashes.SHA256()))
         return signature.hex(), 2
+    # 未找到 ECDSA 私钥时禁止静默降级：明确告警，便于运维发现密钥未正确挂载
+    import logging
+    _logger = logging.getLogger("videogen")
+    _logger.error(
+        "ECDSA 私钥不可用（ECDSA_PRIVATE_KEY_PATH=%r），正在降级使用旧版 HMAC 签名；请检查密钥文件配置",
+        getattr(settings, "ECDSA_PRIVATE_KEY_PATH", ""),
+    )
     hmac_key = _get_hmac_signing_key()
     if hmac_key is not None:
         sig = _hmac.new(hmac_key, payload, hashlib.sha256).hexdigest()
@@ -100,7 +107,7 @@ def verify_signature(data: dict, signature: str) -> bool:
                 from cryptography.hazmat.primitives import hashes
                 with open(pubkey_path, "rb") as f:
                     public_key = serialization.load_pem_public_key(f.read())
-                public_key.verify(bytes.fromhex(signature), payload, ec.ECDSA(hashes.SHA256()))
+                public_key.verify(bytes.fromhex(signature), payload, ec.ECDSA(hashes.SHA256()))  # type: ignore[call-arg]
                 return True
         elif sig_ver == 1:
             hmac_key = _get_hmac_signing_key()
@@ -140,7 +147,7 @@ def is_license_time_expired(license_obj: License) -> bool:
     if exp.tzinfo is None:
         from datetime import timezone as _tz
         exp = exp.replace(tzinfo=_tz.utc)
-    return exp < now
+    return exp < now  # type: ignore[return-value]
 
 
 # 套餐对应的有效期增量
@@ -185,10 +192,13 @@ def calc_renewal_expiry(existing_expiry_date, plan_type: PlanType) -> Optional[d
     # 调用方应在调用前检查终身会员保护
 
     max_total = delta * MAX_STACK_MULTIPLIER
-    if remaining + delta > max_total:
-        return now + max_total
-    else:
-        return now + remaining + delta
+    total = remaining + delta
+    # 3倍上限仅限制叠加后的总时长，且绝不能缩短已有到期时间
+    if remaining < max_total and total > max_total:
+        total = max_total
+    if total < remaining:
+        total = remaining
+    return now + total
 
 
 async def process_paid_order(db: AsyncSession, order, payment_prefix: str) -> None:
@@ -210,6 +220,15 @@ async def process_paid_order(db: AsyncSession, order, payment_prefix: str) -> No
             logging.getLogger("videogen").info(
                 f"User {order.user_id} is lifetime member, skipping license downgrade from {payment_prefix} order {order.order_no}"
             )
+            # 若重复购买终身套餐，仅校正账号状态，不改变终身属性
+            if order.plan_type == PlanType.LIFETIME:
+                order_user_result = await db.execute(select(User).where(User.id == order.user_id))
+                order_user = order_user_result.scalar_one_or_none()
+                existing_license.is_valid = order_user.is_active if order_user else existing_license.is_valid
+                existing_license.expiry_date = None
+                existing_license.trial_start = None
+                existing_license.trial_end = None
+                await db.flush()
         else:
             existing_license.license_type = LicenseType.PRO
             existing_license.plan_type = order.plan_type
@@ -339,6 +358,8 @@ async def activate_license(db: AsyncSession, user_id: int, license_key: str) -> 
 
     # 使用前面已查询并加锁的existing_license，避免重复查询和加锁
     if existing_license:
+        # 必须在覆盖 plan_type 之前记录原套餐，否则同套餐判断恒为 True
+        same_plan = (existing_license.plan_type == license_key_obj.plan_type)
         existing_license.plan_type = license_key_obj.plan_type
         if license_key_obj.plan_type == PlanType.LIFETIME:
             existing_license.license_type = LicenseType.PRO
@@ -371,7 +392,6 @@ async def activate_license(db: AsyncSession, user_id: int, license_key: str) -> 
                     current_expiry = current_expiry.replace(tzinfo=timezone.utc)
                 now = datetime.now(timezone.utc)
                 remaining = max(current_expiry - now, timedelta(0))
-                same_plan = (existing_license.plan_type == license_key_obj.plan_type)
                 if same_plan:
                     max_total = expiry_delta * 3
                     if remaining + expiry_delta > max_total:
@@ -476,7 +496,6 @@ def encode_license_data(license: License, username: str) -> LicenseData:
             if exp_check < datetime.now(timezone.utc):
                 is_expired = True
         if not is_expired:
-            from ..config import settings
             now = datetime.now(timezone.utc)
             plan_type_val = license.plan_type.value if license.plan_type else None
             license_type_val = license.license_type.value if isinstance(license.license_type, str) else license.license_type.value
@@ -527,7 +546,7 @@ def encode_license_data(license: License, username: str) -> LicenseData:
 
     sig, sig_ver = sign_license_data(data_without_sig)
 
-    return LicenseData(
+    return LicenseData(  # type: ignore[call-arg]
         sig=sig,
         sig_ver=sig_ver,
         username=username,

@@ -11,9 +11,7 @@
 """
 
 import threading
-import time
 import base64
-import os
 from .config import get_http_session
 
 
@@ -96,18 +94,6 @@ def get_image_provider_models(provider_id):
     if not provider:
         return []
     return provider["models"]
-
-
-def get_all_image_providers():
-    result = []
-    for pid, pcfg in IMAGE_PROVIDER_CONFIG.items():
-        result.append({
-            "id": pid,
-            "name": pcfg["name"],
-            "default_model": pcfg["default_model"],
-            "model_count": len(pcfg["models"]),
-        })
-    return result
 
 
 def get_effective_image_base_url():
@@ -369,7 +355,7 @@ def _call_stability_v2(prompt, negative_prompt, width, height,
         b64_data = base64.b64encode(response.content).decode("utf-8")
 
         if log_callback:
-            log_callback(f"✅ Stability AI生图成功")
+            log_callback("✅ Stability AI生图成功")
 
         return b64_data, model
 
@@ -464,7 +450,7 @@ def test_cloud_image_connection(api_key, provider_id, model=None, custom_base_ur
                 timeout=15,
             )
             if response.status_code == 200:
-                return True, f"连接成功！Stability AI 账号验证通过"
+                return True, "连接成功！Stability AI 账号验证通过"
             elif response.status_code == 401:
                 return False, "API Key无效"
             else:

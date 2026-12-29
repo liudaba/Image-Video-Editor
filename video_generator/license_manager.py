@@ -6,6 +6,7 @@
 
 此模块为客户端核心安全模块，由 PyArmor 混淆保护。
 """
+from video_generator.diagnostics import log_swallowed
 
 import json
 import os
@@ -24,6 +25,7 @@ from .client_store import (
     clear_credentials as _db_clear_credentials,
     save_license_cache as _db_save_license_cache,
     load_license_cache as _db_load_license_cache,
+    load_license_cache_with_meta as _db_load_license_cache_with_meta,
     clear_license_cache as _db_clear_license_cache,
     migrate_from_json as _db_migrate_from_json,
 )
@@ -33,16 +35,6 @@ logger = logging.getLogger("license_manager")
 # ============ 离线容忍配置 ============
 # 与服务端 license_service.py 的 offline_hours_map 保持一致
 # 商业运营版：收紧离线容忍窗口，防止钻空子
-_OFFLINE_TOLERANCE = {
-    "trial": 2,        # 试用2小时（原4小时，收紧防止滥用）
-    "trial_15d": 2,    # 试用2小时
-    "monthly": 12,     # 月度12小时（原24小时，半天内必须联网验证）
-    "quarterly": 24,   # 季度24小时（原48小时）
-    "yearly": 48,      # 年度48小时（原72小时，2天内联网即可）
-    "lifetime": 72,    # 终身72小时（原168小时/7天太长，3天足够）
-    "pro": 48,         # PRO会员48小时（原72小时）
-}
-
 # 心跳间隔（秒）
 _HEARTBEAT_INTERVAL = 180  # 3分钟
 # 心跳失败后重试间隔
@@ -58,26 +50,41 @@ def _get_app_dir() -> str:
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+def _get_bundled_key_candidates(filename: str):
+    """返回只读打包资源目录中的密钥候选路径（优先于可写的exe同级目录）"""
+    candidates = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(os.path.join(meipass, filename))
+    if getattr(sys, "frozen", False):
+        exe_dir = os.path.dirname(sys.executable)
+        candidates.append(os.path.join(exe_dir, "_internal", filename))
+    return candidates
+
+
 def _get_verify_key_path() -> str:
     """获取签名验证公钥路径
 
-    优先查找exe同级目录，然后查找_internal目录（PyInstaller打包模式）。
+    优先查找打包内置目录（_MEIPASS/_internal），避免exe同级可写目录被替换公钥；
+    仅在内置目录缺失时回退到exe同级目录。
     """
-    # 优先：exe同级目录
+    for path in _get_bundled_key_candidates(".license_verify_pubkey.pem"):
+        if os.path.exists(path):
+            return path
+
+    # 回退：exe同级目录（源码运行或旧版打包布局）
     primary = os.path.join(_get_app_dir(), ".license_verify_pubkey.pem")
     if os.path.exists(primary):
         return primary
-
-    # 回退：_internal 目录（PyInstaller --add-data 放置位置）
-    if getattr(sys, "frozen", False):
-        internal_path = os.path.join(
-            os.path.dirname(sys.executable), "_internal", ".license_verify_pubkey.pem"
-        )
-        if os.path.exists(internal_path):
-            return internal_path
-
-    # 都不存在时返回主路径（后续逻辑会处理文件不存在的情况）
     return primary
+
+
+def _get_verify_hmac_key_path() -> str:
+    """获取 HMAC 旧版验证密钥路径（同样优先使用打包内置目录）"""
+    for path in _get_bundled_key_candidates(".license_verify_key"):
+        if os.path.exists(path):
+            return path
+    return os.path.join(_get_app_dir(), ".license_verify_key")
 
 
 class LicenseManager:
@@ -111,8 +118,8 @@ class LicenseManager:
                 # 首次创建时，从旧版JSON文件迁移数据到SQLite
                 try:
                     _db_migrate_from_json()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("license_manager:LicenseManager.__new__", _diag_exc, "warning")
                 cls._instance = instance
             return cls._instance
 
@@ -419,10 +426,17 @@ class LicenseManager:
             {"valid": bool, "message": str, ...} 字典
         """
         # 仅在内存中无许可证数据时才从缓存文件加载
+        cache_cached_at = None
         if not self.license_data:
-            cached = self._load_license_cache()
-            if cached:
-                self.license_data = cached
+            try:
+                cached_meta = _db_load_license_cache_with_meta()
+            except Exception as _diag_exc:
+                log_swallowed("license_manager:LicenseManager.check_license", _diag_exc, "warning")
+                cached_meta = None
+            if cached_meta:
+                cached, cache_cached_at = cached_meta
+                if cached:
+                    self.license_data = cached
 
         if not self.license_data:
             return {"valid": False, "message": "未登录"}
@@ -435,31 +449,53 @@ class LicenseManager:
         if not self._verify_license_signature(self.license_data):
             return {"valid": False, "message": "许可证签名验证失败"}
 
+        # 设备指纹绑定校验：许可证签名中包含 machine_fingerprint 时必须与当前设备一致
+        bound_fingerprint = self.license_data.get("machine_fingerprint")
+        if bound_fingerprint:
+            current_fp = self._get_machine_fingerprint()
+            if current_fp and current_fp != "unknown" and current_fp != bound_fingerprint:
+                return {"valid": False, "message": "设备指纹不匹配，请重新登录"}
+
+        # 系统时钟回拨检测：缓存写入时间晚于当前系统时间说明系统时间被调小
+        if cache_cached_at:
+            try:
+                cached_dt = datetime.fromisoformat(cache_cached_at.replace("Z", "+00:00"))
+                if cached_dt.tzinfo is None:
+                    cached_dt = cached_dt.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) + timedelta(minutes=10) < cached_dt:
+                    return {"valid": False, "message": "检测到系统时间异常，请校准时间后重试"}
+            except (ValueError, TypeError, AttributeError):
+                pass
+
         # 检查 is_valid 字段
         if not self.license_data.get("is_valid", False):
             return {"valid": False, "message": "许可证已失效"}
 
-        # 检查离线容忍时间
+        # 检查离线容忍时间（解析失败视为无效，避免格式异常绕过校验）
         offline_until = self.license_data.get("offline_until")
         if offline_until:
             try:
                 offline_dt = datetime.fromisoformat(offline_until.replace("Z", "+00:00"))
+                if offline_dt.tzinfo is None:
+                    offline_dt = offline_dt.replace(tzinfo=timezone.utc)
                 now = datetime.now(timezone.utc)
                 if now > offline_dt:
                     return {"valid": False, "message": "离线时间超限，请联网验证"}
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError, AttributeError):
+                return {"valid": False, "message": "离线时间格式无效"}
 
-        # 检查过期时间
+        # 检查过期时间（解析失败视为无效，避免格式异常绕过校验）
         expiry = self.license_data.get("expiry_date")
         if expiry:
             try:
                 expiry_dt = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+                if expiry_dt.tzinfo is None:
+                    expiry_dt = expiry_dt.replace(tzinfo=timezone.utc)
                 now = datetime.now(timezone.utc)
                 if now > expiry_dt:
                     return {"valid": False, "message": "许可证已过期"}
-            except (ValueError, TypeError):
-                pass
+            except (ValueError, TypeError, AttributeError):
+                return {"valid": False, "message": "有效期格式无效"}
 
         days_left = self.license_data.get("days_left", -1)
         return {
@@ -474,7 +510,7 @@ class LicenseManager:
             "membership_type_name": self.license_data.get("membership_type_name", ""),
         }
 
-    def verify_with_server(self) -> bool:
+    def verify_with_server(self, _renew_retried: bool = False) -> bool:
         """向服务器验证许可证状态
 
         同时检查设备绑定限制，确保当前设备可以使用。
@@ -519,10 +555,14 @@ class LicenseManager:
                 self._server_invalid = True
                 return False
             elif response.status_code == 401:
-                # Token 过期，尝试续期
-                renewed = self._renew_token()
-                if renewed:
-                    return self.verify_with_server()
+                # Token 过期，尝试续期（仅一次，防止无限递归）
+                if not _renew_retried and not getattr(self, '_renewing_token', False):
+                    self._renewing_token = True
+                    try:
+                        if self._renew_token():
+                            return self.verify_with_server(_renew_retried=True)
+                    finally:
+                        self._renewing_token = False
                 return False
             elif response.status_code == 403:
                 # 账户被禁用
@@ -597,8 +637,8 @@ class LicenseManager:
                         if self._auth_revoked_callback and not self._auth_revoked_notified:
                             try:
                                 self._auth_revoked_callback()
-                            except Exception:
-                                pass
+                            except Exception as _diag_exc:
+                                log_swallowed("license_manager:LicenseManager._heartbeat_loop", _diag_exc, "warning")
                             self._auth_revoked_notified = True
                         # 重置计数器，避免每次心跳都重复触发回调
                         self._heartbeat_failures = 0
@@ -607,7 +647,7 @@ class LicenseManager:
                 logger.error("心跳循环异常: %s", e)
                 self._heartbeat_failures += 1
 
-    def _send_heartbeat(self) -> bool:
+    def _send_heartbeat(self, _renew_retried: bool = False) -> bool:
         """发送心跳请求
 
         Returns:
@@ -656,11 +696,13 @@ class LicenseManager:
                     if self._heartbeat_failures > 0 and self._auth_recovered_callback:
                         try:
                             self._auth_recovered_callback()
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("license_manager:LicenseManager._send_heartbeat", _diag_exc, "warning")
                     return True
                 else:
-                    reason = data.get("reason", "授权已失效")
+                    reason = data.get("reason") or "授权已失效"
+                    if not isinstance(reason, str):
+                        reason = str(reason)
                     logger.warning("心跳返回授权无效: %s", reason)
                     # 服务端明确返回无效（非网络问题），立即触发授权失效回调
                     # 避免管理员禁用用户后客户端长时间不感知
@@ -668,22 +710,21 @@ class LicenseManager:
                     if reason.startswith(immediate_revoke_reasons) and self._auth_revoked_callback and not self._auth_revoked_notified:
                         try:
                             self._auth_revoked_callback()
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("license_manager:LicenseManager._send_heartbeat", _diag_exc, "warning")
                         self._auth_revoked_notified = True
                         # 重置计数器，避免回调被重复触发
                         self._heartbeat_failures = 0
                     return False
             elif response.status_code == 401:
                 # Token 过期，尝试续期（仅一次，防止无限递归）
-                if not getattr(self, '_renewing_token', False):
+                if not _renew_retried and not getattr(self, '_renewing_token', False):
                     self._renewing_token = True
                     try:
-                        renewed = self._renew_token()
+                        if self._renew_token():
+                            return self._send_heartbeat(_renew_retried=True)
                     finally:
                         self._renewing_token = False
-                    if renewed:
-                        return self._send_heartbeat()
                 return False
             elif response.status_code == 403:
                 # 账户被禁用，立即标记授权失效并触发回调
@@ -692,8 +733,8 @@ class LicenseManager:
                 if self._auth_revoked_callback and not self._auth_revoked_notified:
                     try:
                         self._auth_revoked_callback()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("license_manager:LicenseManager._send_heartbeat", _diag_exc, "warning")
                     self._auth_revoked_notified = True
                     self._heartbeat_failures = 0
                 return False
@@ -726,8 +767,10 @@ class LicenseManager:
                 data = response.json()
                 new_token = data.get("access_token")
                 license_info = data.get("license")
-                if new_token:
-                    self._set_token(new_token)
+                if not new_token:
+                    logger.warning("Token续期响应缺少access_token")
+                    return False
+                self._set_token(new_token)
                 if license_info:
                     is_valid = license_info.get("is_valid", False)
                     if is_valid:
@@ -760,8 +803,8 @@ class LicenseManager:
             if username and password:
                 success, _ = self.login_user(username, password)
                 return success
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("license_manager:LicenseManager._try_silent_relogin", _diag_exc, "warning")
         return False
 
     # ============ 凭证持久化 ============
@@ -812,16 +855,16 @@ class LicenseManager:
                     _db_clear_credentials()
                     return username, "", save_user, False
             return username, password, save_user, save_pass
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("license_manager:LicenseManager.load_login_credentials", _diag_exc, "warning")
         return "", "", False, False
 
     def clear_login_credentials(self):
         """清除保存的登录凭证"""
         try:
             _db_clear_credentials()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("license_manager:LicenseManager.clear_login_credentials", _diag_exc, "warning")
 
     # ============ 许可证缓存 ============
 
@@ -836,8 +879,8 @@ class LicenseManager:
         """从本地缓存加载许可证数据"""
         try:
             return _db_load_license_cache()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("license_manager:LicenseManager._load_license_cache", _diag_exc, "warning")
         return None
 
     def _clear_license_cache(self):
@@ -872,21 +915,24 @@ class LicenseManager:
             }
             payload = json.dumps(check, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+            if isinstance(sig_ver, bool) or sig_ver not in (1, 2):
+                logger.warning("不支持的许可证签名版本: %r", sig_ver)
+                return False
             if sig_ver == 2:
                 # ECDSA 签名验证
-                pubkey_path = _get_verify_key_path()  # 已包含 _internal 目录回退
+                pubkey_path = _get_verify_key_path()  # 优先打包内置目录，回退exe同级目录
                 if os.path.exists(pubkey_path):
                     from cryptography.hazmat.primitives import serialization
                     from cryptography.hazmat.primitives.asymmetric import ec
                     from cryptography.hazmat.primitives import hashes
                     with open(pubkey_path, "rb") as f:
                         public_key = serialization.load_pem_public_key(f.read())
-                    public_key.verify(bytes.fromhex(sig), payload, ec.ECDSA(hashes.SHA256()))
+                    public_key.verify(bytes.fromhex(sig), payload, ec.ECDSA(hashes.SHA256()))  # type: ignore[call-arg]
                     return True
                 return False
             elif sig_ver == 1:
-                # HMAC 签名验证
-                verify_key_path = os.path.join(_get_app_dir(), ".license_verify_key")
+                # HMAC 签名验证（旧版兼容）
+                verify_key_path = _get_verify_hmac_key_path()
                 if os.path.exists(verify_key_path):
                     import hmac as _hmac
                     with open(verify_key_path, "rb") as f:
@@ -910,8 +956,8 @@ class LicenseManager:
         try:
             from .auth_fingerprint import generate_fingerprint
             return generate_fingerprint()
-        except ImportError:
-            pass
+        except ImportError as _diag_exc:
+            log_swallowed("license_manager:LicenseManager._get_machine_fingerprint", _diag_exc, "debug")
 
         # 降级方案：使用基本硬件信息生成指纹
         try:
@@ -973,8 +1019,8 @@ class LicenseManager:
                         now = datetime.now(exp_dt.tzinfo) if hasattr(exp_dt, 'tzinfo') else datetime.now()
                         delta = exp_dt - now
                         info["days_left"] = max(0, delta.days + (1 if delta.seconds > 0 else 0))
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("license_manager:LicenseManager.get_account_info", _diag_exc, "debug")
 
         return info
 

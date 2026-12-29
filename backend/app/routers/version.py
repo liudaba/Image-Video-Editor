@@ -1,7 +1,8 @@
+import re
+
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
-from datetime import datetime, timezone
 
 from ..database import get_db
 from ..models import AppVersion
@@ -13,9 +14,12 @@ router = APIRouter(prefix="/api/version", tags=["version"])
 
 def _version_tuple(version_str: str) -> tuple:
     try:
-        return tuple(int(x) for x in version_str.split("."))
-    except (ValueError, AttributeError):
-        return (0, 0, 0)
+        parts = [int(x) for x in str(version_str).split(".")]
+        while len(parts) < 4:
+            parts.append(0)
+        return tuple(parts)
+    except (ValueError, AttributeError, TypeError):
+        return (0, 0, 0, 0)
 
 
 @router.get("/latest", response_model=VersionInfo, summary="获取最新版本信息")
@@ -74,10 +78,17 @@ async def get_latest_version(
             if candidates:
                 # 选 from_version 最大的（最接近客户端版本的），减少多余文件
                 patch_info = max(candidates, key=lambda v: _version_tuple(v.from_version))
+            # 无 from_version <= current_version 的补丁时不再降级选取更高基线的补丁，
+            # 避免把基于更新版本的增量补丁错误应用到旧客户端；此时走全量包更新
             elif all_patches:
-                # 最终兜底：没有任何 from_version <= current_version 的补丁时，
-                # 使用 from_version 最低的补丁（包含所有变更文件，确保更新完整）
-                patch_info = min(all_patches, key=lambda v: _version_tuple(v.from_version))
+                patch_info = None
+
+    # P0: 无有效 SHA256 的补丁不得下发，避免客户端跳过完整性校验
+    if patch_info and not (
+        patch_info.patch_hash
+        and re.fullmatch(r"(?:sha256:)?[0-9a-fA-F]{64}", patch_info.patch_hash.strip())
+    ):
+        patch_info = None
 
     # 构建返回信息：优先使用最新版本号对应的全量包记录
     full_info = None

@@ -16,7 +16,6 @@
 
 import threading
 import time
-import json
 import base64
 import requests
 from .config import get_http_session
@@ -126,28 +125,6 @@ def get_provider_models(provider_id):
     if not provider:
         return []
     return provider["models"]
-
-
-def get_all_providers():
-    result = []
-    for pid, pcfg in PROVIDER_CONFIG.items():
-        result.append({
-            "id": pid,
-            "name": pcfg["name"],
-            "default_model": pcfg["default_model"],
-            "model_count": len(pcfg["models"]),
-        })
-    return result
-
-
-def get_effective_base_url():
-    with _cloud_llm_lock:
-        custom = _cloud_llm_config.get("custom_base_url", "").strip()
-        if custom:
-            return custom.rstrip("/")
-        provider_id = _cloud_llm_config.get("provider", "deepseek")
-        provider = PROVIDER_CONFIG.get(provider_id, {})
-        return provider.get("base_url", "").rstrip("/")
 
 
 def call_cloud_llm(system_prompt, user_prompt, log_callback=None,
@@ -305,15 +282,16 @@ def call_cloud_llm(system_prompt, user_prompt, log_callback=None,
                     log_callback("⚠️ 云端模型返回空结果")
                 return None, None
 
-            content = choices[0].get("message", {}).get("content", "").strip()
+            content = ((choices[0].get("message") or {}).get("content") or "")
+            content = content.strip() if isinstance(content, str) else str(content).strip()
             if not content:
                 if log_callback:
                     log_callback("⚠️ 云端模型返回空内容")
                 return None, None
 
-            usage = result_data.get("usage", {})
-            prompt_tokens = usage.get("prompt_tokens", 0)
-            completion_tokens = usage.get("completion_tokens", 0)
+            usage = result_data.get("usage") or {}
+            prompt_tokens = int(usage.get("prompt_tokens") or 0)
+            completion_tokens = int(usage.get("completion_tokens") or 0)
 
             if log_callback:
                 log_callback(f"✅ 云端模型调用成功: {model} (tokens: {prompt_tokens}+{completion_tokens})")
@@ -337,7 +315,7 @@ def call_cloud_llm(system_prompt, user_prompt, log_callback=None,
         except Exception as e:
             if log_callback:
                 log_callback("=" * 50)
-                log_callback(f"❌ 云端模型调用异常！")
+                log_callback("❌ 云端模型调用异常！")
                 log_callback(f"   {type(e).__name__}: {str(e)[:150]}")
                 log_callback("=" * 50)
             return None, None
@@ -397,7 +375,8 @@ def test_cloud_connection(api_key, provider_id, model=None, custom_base_url=""):
             return False, f"API错误 ({response.status_code}): {err}"
 
         result_data = response.json()
-        content = result_data.get("choices", [{}])[0].get("message", {}).get("content", "")
+        _choices = result_data.get("choices") or [{}]
+        content = ((_choices[0].get("message") or {}).get("content") or "")
         if content:
             return True, f"连接成功！模型 {model} 响应正常"
         return True, "连接成功（模型返回空响应，但API可用）"
@@ -456,18 +435,6 @@ def get_asr_provider_models(provider_id):
     if not provider:
         return []
     return provider["models"]
-
-
-def get_all_asr_providers():
-    result = []
-    for pid, pcfg in ASR_PROVIDER_CONFIG.items():
-        result.append({
-            "id": pid,
-            "name": pcfg["name"],
-            "default_model": pcfg["default_model"],
-            "model_count": len(pcfg["models"]),
-        })
-    return result
 
 
 _cloud_asr_lock = threading.Lock()
@@ -705,7 +672,11 @@ def _call_openai_whisper_api(audio_path, api_key, language, model="whisper-1",
             return None, None
 
         if log_callback:
-            duration = result_data.get("duration", 0)
+            duration = result_data.get("duration") or 0
+            try:
+                duration = float(duration)
+            except (TypeError, ValueError):
+                duration = 0.0
             log_callback(f"✅ 云端语音识别完成: {len(compatible_segments)}个片段, 时长{duration:.1f}秒")
 
         return compatible_segments, full_text
@@ -713,7 +684,7 @@ def _call_openai_whisper_api(audio_path, api_key, language, model="whisper-1",
     except Exception as e:
         if log_callback:
             log_callback("=" * 50)
-            log_callback(f"❌ 云端ASR调用异常！")
+            log_callback("❌ 云端ASR调用异常！")
             log_callback(f"   {type(e).__name__}: {str(e)[:150]}")
             log_callback("=" * 50)
         return None, None
@@ -794,7 +765,11 @@ def _call_dashscope_asr(audio_path, api_key, language, model="sensevoice-v1",
             return None, None
 
         if log_callback:
-            duration = result_data.get("duration", 0)
+            duration = result_data.get("duration") or 0
+            try:
+                duration = float(duration)
+            except (TypeError, ValueError):
+                duration = 0.0
             log_callback(f"✅ 阿里云语音识别完成: {len(compatible_segments)}个片段, 时长{duration:.1f}秒")
 
         return compatible_segments, full_text
@@ -810,7 +785,6 @@ def _call_tencent_asr(audio_path, api_key, language, model="16k_zh", log_callbac
 
     注意：腾讯云ASR需要 SecretId + SecretKey，此处 api_key 格式为 "SecretId:SecretKey"
     """
-    import os
     import hashlib
     import hmac
     import time

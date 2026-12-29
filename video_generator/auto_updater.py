@@ -8,6 +8,7 @@
 5. 下载更新包（含SHA256完整性校验 + 断点续传）
 6. 更新完成后自动重启程序
 """
+from video_generator.diagnostics import log_swallowed
 
 import hashlib
 import json
@@ -16,7 +17,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tkinter as tk
@@ -140,6 +140,16 @@ def hmac_compare_digest(a, b):
     return _hmac.compare_digest(a.encode('utf-8'), b.encode('utf-8'))
 
 
+def _normalize_sha256(value) -> str:
+    """强制返回 64 位十六进制 SHA256；缺失或格式非法返回空串"""
+    if not value or not isinstance(value, str):
+        return ''
+    v = value.strip().lower()
+    if v.startswith('sha256:'):
+        v = v[len('sha256:'):]
+    return v if len(v) == 64 and all(c in '0123456789abcdef' for c in v) else ''
+
+
 def _file_sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, 'rb') as f:
@@ -183,7 +193,7 @@ class UpdateManager:
     def _validate_download_url(self, url):
         try:
             parsed = urlparse(url)
-            return parsed.hostname in _get_allowed_hosts()
+            return parsed.scheme in ("http", "https") and parsed.hostname in _get_allowed_hosts()
         except Exception:
             return False
 
@@ -196,8 +206,8 @@ class UpdateManager:
                     token = LicenseManager()._get_token()
                     if token:
                         headers["Authorization"] = f"Bearer {token}"
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("auto_updater:UpdateManager.check_for_updates.check_thread", _diag_exc, "warning")
 
                 response = get_http_session().get(
                     self.UPDATE_API_URL,
@@ -244,6 +254,13 @@ class UpdateManager:
         if not self._validate_download_url(download_url):
             if error_callback:
                 error_callback("下载地址不合法，拒绝下载")
+            return
+
+        # P0: 无有效 SHA256 时绝不下载执行，防止中间人篡改安装包
+        expected_hash = _normalize_sha256(expected_hash)
+        if not expected_hash:
+            if error_callback:
+                error_callback("更新包缺少有效的 SHA256 校验值，拒绝下载")
             return
 
         with self._state_lock:
@@ -401,13 +418,24 @@ class PatchUpdater:
                 error_callback("补丁下载地址不合法，拒绝下载")
             return
 
+        # P0: 补丁包必须携带有效 SHA256，禁止 hash 为空时跳过校验
+        expected_hash = _normalize_sha256(
+            version_info.get('patch_hash') or version_info.get('sha256')
+        )
+        if not expected_hash:
+            if error_callback:
+                error_callback("补丁包缺少有效的 SHA256 校验值，拒绝更新")
+            return
+
         with self._lock:
-            self._cancel_requested = False
-            if self._is_running:
-                if error_callback:
-                    error_callback("补丁更新正在进行中")
-                return
-            self._is_running = True
+            already_running = self._is_running
+            if not already_running:
+                self._cancel_requested = False
+                self._is_running = True
+        if already_running:
+            if error_callback:
+                error_callback("补丁更新正在进行中")
+            return
         temp_dir = None
 
         def _do_patch():
@@ -417,10 +445,11 @@ class PatchUpdater:
                 if progress_callback:
                     progress_callback(0, 100, 0, "正在下载补丁包...")
 
-                # 使用固定缓存目录，支持断点续传
+                # 使用按补丁哈希固定的缓存目录，支持跨次调用断点续传且避免临时目录泄漏
                 cache_dir = str(_PATCH_CACHE_DIR)
                 os.makedirs(cache_dir, exist_ok=True)
-                temp_dir = tempfile.mkdtemp(prefix='videogen_patch_', dir=cache_dir)
+                temp_dir = os.path.join(cache_dir, f'patch_{expected_hash[:16]}')
+                os.makedirs(temp_dir, exist_ok=True)
                 zip_path = os.path.join(temp_dir, 'patch.zip')
 
                 sha256_hash = hashlib.sha256()
@@ -487,12 +516,16 @@ class PatchUpdater:
                 # 下载完成，关闭response
                 resp.close()
 
-                # 2. SHA256校验（优先使用patch_hash）
-                expected_hash = version_info.get('patch_hash') or version_info.get('file_hash') or version_info.get('sha256', '')
-                if expected_hash:
-                    actual_hash = sha256_hash.hexdigest()
-                    if not hmac_compare_digest(actual_hash, expected_hash):
-                        raise ValueError(f"补丁包SHA256校验失败")
+                # 2. SHA256强制校验（禁止跳过）
+                actual_hash = sha256_hash.hexdigest()
+                if not hmac_compare_digest(actual_hash, expected_hash):
+                    # 校验失败的包不能留作断点续传，否则后续重试会一直复用损坏文件
+                    try:
+                        if os.path.exists(zip_path):
+                            os.remove(zip_path)
+                    except OSError as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater.download_and_apply", _diag_exc, "debug")
+                    raise ValueError("补丁包SHA256校验失败")
 
                 if progress_callback:
                     progress_callback(0, 0, 65, "正在解压补丁包...")
@@ -528,9 +561,10 @@ class PatchUpdater:
                 if progress_callback:
                     progress_callback(0, 0, 70, "正在校验文件...")
 
-                # 5. 校验manifest中的文件
-                if manifest:
-                    self._verify_manifest(manifest, extract_dir)
+                # 5. 校验manifest中的文件（强制要求合法 manifest，禁止降级为全目录覆盖）
+                if not manifest or not manifest.files:
+                    raise ValueError("补丁包缺少有效的 manifest.json 或文件列表，拒绝应用更新")
+                self._verify_manifest(manifest, extract_dir)
 
                 # 6. 应用补丁
                 if self.cancel_requested:
@@ -564,8 +598,8 @@ class PatchUpdater:
                         extract_dir = os.path.join(temp_dir, 'extracted')
                         if os.path.exists(extract_dir):
                             shutil.rmtree(extract_dir, ignore_errors=True)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater.download_and_apply._do_patch", _diag_exc, "debug")
             else:
                 # 成功后清理整个临时目录
                 with self._lock:
@@ -573,8 +607,8 @@ class PatchUpdater:
                 if temp_dir:
                     try:
                         shutil.rmtree(temp_dir, ignore_errors=True)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater.download_and_apply._do_patch", _diag_exc, "debug")
 
         thread = threading.Thread(target=_do_patch, daemon=True)
         thread.start()
@@ -605,8 +639,8 @@ class PatchUpdater:
                 force_update=data.get('force_update', False),
             )
         except Exception as e:
-            logger.warning(f"Failed to load manifest: {e}")
-            return None
+            # P0: 损坏/伪造的 manifest 不得静默降级为全目录替换
+            raise ValueError(f"补丁 manifest.json 解析失败: {e}")
 
     def _verify_manifest(self, manifest: PatchManifest, extract_dir: str):
         for entry in manifest.files:
@@ -618,114 +652,81 @@ class PatchUpdater:
                 raise ValueError(f'非法路径: {entry.path}')
 
             src = os.path.join(extract_dir, entry.path)
-            if not os.path.exists(src):
+            if not os.path.isfile(src):
                 raise ValueError(f'补丁文件缺失: {entry.path}')
-            if entry.sha256:
-                actual = _file_sha256(src)
-                if actual != entry.sha256:
-                    raise ValueError(f'文件校验失败: {entry.path}')
+            expected = _normalize_sha256(entry.sha256)
+            if not expected:
+                raise ValueError(f'补丁文件缺少SHA256校验值: {entry.path}')
+            actual = _file_sha256(src)
+            if not hmac_compare_digest(actual, expected):
+                raise ValueError(f'文件校验失败: {entry.path}')
+            if entry.size and os.path.getsize(src) != entry.size:
+                raise ValueError(f'文件大小不匹配: {entry.path}')
 
     def _apply_patch(self, extract_dir: str, manifest, new_version: str, progress_callback=None):
-        total_files = len(manifest.files) if manifest and manifest.files else 0
+        if not manifest or not manifest.files:
+            raise ValueError("补丁 manifest 缺失或文件列表为空，拒绝覆盖安装目录")
+        total_files = len(manifest.files)
         processed = 0
 
         # 收集已替换的文件，用于回滚
         replaced_files = []  # [(dst_path, backup_path), ...]
 
         try:
-            if manifest and manifest.files:
-                # 按manifest逐文件原子替换
-                for entry in manifest.files:
-                    src = os.path.join(extract_dir, entry.path)
-                    dst = _ROOT_DIR / entry.path
+            # 仅按 manifest 逐文件原子替换，不再支持无 manifest 的全目录覆盖
+            for entry in manifest.files:
+                if self.cancel_requested:
+                    raise ValueError("更新已取消")
+                src = os.path.join(extract_dir, entry.path)
+                dst = _ROOT_DIR / entry.path
 
-                    # 路径安全校验：防止路径穿越攻击
-                    try:
-                        dst.resolve().relative_to(_ROOT_DIR.resolve())
-                    except ValueError:
-                        raise ValueError(f"非法路径: {entry.path}")
+                # 路径安全校验：防止路径穿越攻击
+                try:
+                    dst.resolve().relative_to(_ROOT_DIR.resolve())
+                except ValueError:
+                    raise ValueError(f"非法路径: {entry.path}")
 
-                    dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.parent.mkdir(parents=True, exist_ok=True)
 
-                    # 备份原文件（用于回滚）
-                    backup_path = None
-                    if dst.exists():
-                        backup_path = str(dst) + '.bak'
-                        # 清理上次残留的备份
-                        if os.path.exists(backup_path):
-                            try:
-                                if os.path.isdir(backup_path):
-                                    shutil.rmtree(backup_path, ignore_errors=True)
-                                else:
-                                    os.remove(backup_path)
-                            except Exception:
-                                pass
-                        shutil.copy2(str(dst), backup_path)
-
-                    # 原子替换：先写.tmp，再os.replace()
-                    # os.replace()跨驱动器会失败，回退到shutil.move()
-                    tmp_dst = str(dst) + '.tmp'
-                    if os.path.exists(tmp_dst):
+                # 备份原文件（用于回滚）
+                backup_path = None
+                if dst.exists():
+                    backup_path = str(dst) + '.bak'
+                    # 清理上次残留的备份
+                    if os.path.exists(backup_path):
                         try:
-                            os.remove(tmp_dst)
-                        except Exception:
-                            pass
-                    shutil.copy2(src, tmp_dst)
-                    try:
-                        os.replace(tmp_dst, str(dst))
-                    except OSError:
-                        # 跨驱动器时os.replace失败，使用shutil.move
-                        shutil.move(tmp_dst, str(dst))
-
-                    replaced_files.append((str(dst), backup_path))
-                    logger.debug(f"Patched: {entry.path}")
-
-                    processed += 1
-                    if progress_callback and total_files > 0:
-                        pct = 75 + int((processed / total_files) * 20)
-                        progress_callback(0, 0, min(95, pct), f"正在更新: {entry.path}")
-            else:
-                # 无manifest，全目录替换
-                for item in os.listdir(extract_dir):
-                    if item == 'manifest.json':
-                        continue
-                    src = os.path.join(extract_dir, item)
-                    dst = _ROOT_DIR / item
-
-                    # 路径安全校验
-                    try:
-                        dst.resolve().relative_to(_ROOT_DIR.resolve())
-                    except ValueError:
-                        logger.warning(f"Skipping unsafe path: {item}")
-                        continue
-
-                    backup_path = None
-                    if os.path.isdir(src):
-                        if dst.exists():
-                            backup_path = str(dst) + '.bak'
-                            if os.path.exists(backup_path):
+                            if os.path.isdir(backup_path):
                                 shutil.rmtree(backup_path, ignore_errors=True)
-                            shutil.copytree(str(dst), backup_path)
-                            shutil.rmtree(str(dst), ignore_errors=True)
-                        shutil.copytree(src, str(dst))
-                    else:
-                        if dst.exists():
-                            backup_path = str(dst) + '.bak'
-                            shutil.copy2(str(dst), backup_path)
-                        tmp_dst = str(dst) + '.tmp'
-                        if os.path.exists(tmp_dst):
-                            try:
-                                os.remove(tmp_dst)
-                            except Exception:
-                                pass
-                        shutil.copy2(src, tmp_dst)
-                        try:
-                            os.replace(tmp_dst, str(dst))
-                        except OSError:
-                            shutil.move(tmp_dst, str(dst))
+                            else:
+                                os.remove(backup_path)
+                        except Exception as _diag_exc:
+                            log_swallowed("auto_updater:PatchUpdater._apply_patch", _diag_exc, "debug")
+                    shutil.copy2(str(dst), backup_path)
 
-                    replaced_files.append((str(dst), backup_path))
-                    logger.debug(f"Patched: {item}")
+                # 先登记再执行替换，确保替换后任何异常都能回滚（含新增文件）
+                replaced_files.append((str(dst), backup_path))
+
+                # 原子替换：先写.tmp，再os.replace()
+                # os.replace()跨驱动器会失败，回退到shutil.move()
+                tmp_dst = str(dst) + '.tmp'
+                if os.path.exists(tmp_dst):
+                    try:
+                        os.remove(tmp_dst)
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater._apply_patch", _diag_exc, "debug")
+                shutil.copy2(src, tmp_dst)
+                try:
+                    os.replace(tmp_dst, str(dst))
+                except OSError:
+                    # 跨驱动器时os.replace失败，使用shutil.move
+                    shutil.move(tmp_dst, str(dst))
+
+                logger.debug(f"Patched: {entry.path}")
+
+                processed += 1
+                if progress_callback and total_files > 0:
+                    pct = 75 + int((processed / total_files) * 20)
+                    progress_callback(0, 0, min(95, pct), f"正在更新: {entry.path}")
 
             # 写入 version.json 更新版本号
             # 只有实际替换了文件才更新版本号
@@ -739,8 +740,8 @@ class PatchUpdater:
                 if os.path.exists(tmp_version):
                     try:
                         os.remove(tmp_version)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater._apply_patch", _diag_exc, "debug")
                 Path(tmp_version).write_text(
                     json.dumps(version_data, ensure_ascii=False, indent=2), encoding='utf-8'
                 )
@@ -750,18 +751,18 @@ class PatchUpdater:
                     shutil.move(tmp_version, str(version_file))
 
                 # 成功后清理备份文件
-                for dst_path, backup_path in replaced_files:
+                for _, backup_path in replaced_files:
                     if backup_path and os.path.exists(backup_path):
                         try:
                             if os.path.isdir(backup_path):
                                 shutil.rmtree(backup_path, ignore_errors=True)
                             else:
                                 os.remove(backup_path)
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("auto_updater:PatchUpdater._apply_patch", _diag_exc, "debug")
 
                 # 清除已替换文件的 __pycache__ 缓存，确保重启后加载新代码
-                for dst_path, backup_path in replaced_files:
+                for dst_path, _ in replaced_files:
                     try:
                         pycache_dir = os.path.join(os.path.dirname(dst_path), '__pycache__')
                         if os.path.isdir(pycache_dir):
@@ -770,15 +771,15 @@ class PatchUpdater:
                                 if f.startswith(basename + '.') and f.endswith(('.pyc', '.pyo')):
                                     os.remove(os.path.join(pycache_dir, f))
                                     logger.debug(f"Cleared cache: {f}")
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:PatchUpdater._apply_patch", _diag_exc, "debug")
 
         except Exception:
             # 回滚：恢复备份文件
             logger.error("Patch apply failed, rolling back...")
             for dst_path, backup_path in reversed(replaced_files):
-                if backup_path and os.path.exists(backup_path):
-                    try:
+                try:
+                    if backup_path and os.path.exists(backup_path):
                         if os.path.isdir(backup_path):
                             # 目录型备份：先删除当前目录，再恢复备份
                             if os.path.isdir(dst_path):
@@ -790,8 +791,21 @@ class PatchUpdater:
                                 os.replace(backup_path, dst_path)
                             except OSError:
                                 shutil.move(backup_path, dst_path)
-                    except Exception as rollback_err:
-                        logger.error(f"Rollback failed for {dst_path}: {rollback_err}")
+                    elif not backup_path and os.path.exists(dst_path):
+                        # 原文件不存在（本次新增），回滚时删除
+                        if os.path.isdir(dst_path):
+                            shutil.rmtree(dst_path, ignore_errors=True)
+                        else:
+                            os.remove(dst_path)
+                    # 清理可能残留的临时文件
+                    tmp_left = dst_path + '.tmp'
+                    if os.path.exists(tmp_left):
+                        try:
+                            os.remove(tmp_left)
+                        except OSError:
+                            pass
+                except Exception as rollback_err:
+                    logger.error(f"Rollback failed for {dst_path}: {rollback_err}")
             raise
 
 
@@ -904,8 +918,8 @@ class UpdateDialog(tk.Toplevel):
             # 禁用父窗口，防止用户绕过强制更新继续使用
             try:
                 self.parent.attributes('-disabled', True)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog.__init__", _diag_exc, "warning")
             self.grab_set()  # 模态窗口，防止切换到主窗口
         else:
             self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -930,12 +944,12 @@ class UpdateDialog(tk.Toplevel):
         """恢复父窗口的可用状态"""
         try:
             self.parent.attributes('-disabled', False)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._release_parent", _diag_exc, "warning")
         try:
             self.grab_release()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._release_parent", _diag_exc, "debug")
 
     def _on_close(self):
         """关闭窗口时取消正在进行的下载"""
@@ -1040,8 +1054,8 @@ class UpdateDialog(tk.Toplevel):
             # 通过after回到主线程，确保线程安全
             try:
                 self.after(0, lambda: self._on_check_complete(has_update, result))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog.check_updates.on_check_complete", _diag_exc, "debug")
 
         self.update_manager.check_for_updates(on_check_complete)
 
@@ -1139,20 +1153,20 @@ class UpdateDialog(tk.Toplevel):
             # Tkinter不是线程安全的，通过after回到主线程
             try:
                 self.after(0, lambda: self._update_progress(percentage, message, downloaded, total))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_patch_update.on_progress", _diag_exc, "debug")
 
         def on_complete(new_version):
             try:
                 self.after(0, lambda: self._on_patch_complete(new_version))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_patch_update.on_complete", _diag_exc, "debug")
 
         def on_error(error_msg):
             try:
                 self.after(0, lambda: self._on_update_error(error_msg))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_patch_update.on_error", _diag_exc, "debug")
 
         self.patch_updater.download_and_apply(
             version_info,
@@ -1172,8 +1186,8 @@ class UpdateDialog(tk.Toplevel):
                     f"下载中... {UpdateManager.format_size(downloaded)} / "
                     f"{UpdateManager.format_size(total)} ({percentage}%)"
                 )
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._update_progress", _diag_exc, "warning")
 
     def _on_patch_complete(self, new_version):
         """补丁更新完成（在主线程中执行）"""
@@ -1197,8 +1211,8 @@ class UpdateDialog(tk.Toplevel):
                     self.download_btn.config(text="重启程序")
                     self.download_btn.pack(side=tk.LEFT, padx=5)
                     self.download_btn.config(command=lambda: restart_application())
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._on_patch_complete", _diag_exc, "debug")
 
     def _on_update_error(self, error_msg):
         """更新失败（在主线程中执行）"""
@@ -1217,8 +1231,8 @@ class UpdateDialog(tk.Toplevel):
                 messagebox.showerror("更新失败", error_msg)
             # 强制更新失败时，恢复父窗口但保持弹窗不关闭，用户可重试
             # 不调用_release_parent，因为强制更新场景下用户不应回到主界面
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._on_update_error", _diag_exc, "debug")
 
     def _start_full_update(self, version_info):
         download_url = version_info.get('download_url')
@@ -1233,20 +1247,20 @@ class UpdateDialog(tk.Toplevel):
         def on_progress(downloaded, total, percentage):
             try:
                 self.after(0, lambda: self._update_progress(percentage, "", downloaded, total))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_full_update.on_progress", _diag_exc, "debug")
 
         def on_complete(file_path):
             try:
                 self.after(0, lambda: self._on_full_download_complete(file_path))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_full_update.on_complete", _diag_exc, "debug")
 
         def on_error(error_msg):
             try:
                 self.after(0, lambda: self._on_update_error(error_msg))
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("auto_updater:UpdateDialog._start_full_update.on_error", _diag_exc, "debug")
 
         expected_hash = version_info.get('file_hash')
 
@@ -1279,15 +1293,15 @@ class UpdateDialog(tk.Toplevel):
                     self._launch_installer_and_exit(file_path)
                 else:
                     self.download_btn.pack(side=tk.LEFT, padx=5)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._on_full_download_complete", _diag_exc, "debug")
 
     def _launch_installer_and_exit(self, file_path):
         self._spawn_restart_watcher(file_path)
         try:
             self.parent.quit()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auto_updater:UpdateDialog._launch_installer_and_exit", _diag_exc, "debug")
         os._exit(0)
 
     def _spawn_restart_watcher(self, installer_path):
@@ -1462,14 +1476,14 @@ def check_and_notify_update(parent_window, auto_check=False, silent=False):
                     try:
                         if _is_window_alive() and hasattr(parent_window, 'log'):
                             parent_window.log(f"发现新版本 v{version}(后台检查)")
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:check_and_notify_update.on_check_complete", _diag_exc, "debug")
                 else:
                     try:
                         if _is_window_alive() and hasattr(parent_window, 'log'):
                             parent_window.log(f"发现新版本 v{version}(后台检查)")
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("auto_updater:check_and_notify_update.on_check_complete", _diag_exc, "debug")
 
         update_mgr.check_for_updates(on_check_complete)
     else:
@@ -1509,7 +1523,7 @@ def create_patch_zip(
     if base_dir is None:
         base_dir = str(_ROOT_DIR)
 
-    manifest_data = {
+    manifest_data: dict = {
         'version': version,
         'from_version': from_version,
         'files': [],

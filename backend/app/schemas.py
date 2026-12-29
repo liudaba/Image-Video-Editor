@@ -1,7 +1,26 @@
 from pydantic import BaseModel, EmailStr, Field, ConfigDict, field_validator
 from typing import Optional, List
-from datetime import datetime
 import re
+
+
+def _validate_password_strength(v: str) -> str:
+    """统一密码强度校验，注册/重置/改密共用，避免策略不一致"""
+    if len(v) < 8:
+        raise ValueError("密码至少8位")
+    if not re.search(r"[A-Za-z]", v):
+        raise ValueError("密码必须包含字母")
+    if not re.search(r"\d", v):
+        raise ValueError("密码必须包含数字")
+    # 检查常见弱密码
+    weak_passwords = {
+        "123456", "12345678", "123456789", "1234567890", "password", "password1",
+        "password123", "qwerty", "qwerty12", "qwerty123", "abc123", "abc123456",
+        "111111", "123123", "admin", "admin123", "letmein", "welcome", "iloveyou",
+        "11111111", "00000000", "66666666", "88888888", "Aa123456", "Passw0rd",
+    }
+    if v.lower() in weak_passwords:
+        raise ValueError("密码过于简单，请使用更强的密码")
+    return v
 
 
 class UserRegister(BaseModel):
@@ -13,18 +32,7 @@ class UserRegister(BaseModel):
     @field_validator("password")
     @classmethod
     def validate_password_strength(cls, v):
-        if len(v) < 8:
-            raise ValueError("密码至少8位")
-        if not re.search(r"[A-Za-z]", v):
-            raise ValueError("密码必须包含字母")
-        if not re.search(r"\d", v):
-            raise ValueError("密码必须包含数字")
-        # 检查常见弱密码
-        weak_passwords = {"123456", "password", "12345678", "qwerty", "abc123",
-                          "111111", "123123", "admin", "letmein", "welcome"}
-        if v.lower() in weak_passwords:
-            raise ValueError("密码过于简单，请使用更强的密码")
-        return v
+        return _validate_password_strength(v)
 
 
 class UserLogin(BaseModel):
@@ -47,7 +55,7 @@ class HeartbeatRequest(BaseModel):
 
 
 class LicenseData(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, by_alias=True)
+    model_config = ConfigDict(populate_by_name=True)
 
     sig: Optional[str] = Field(None, alias="_sig")
     sig_ver: Optional[int] = Field(None, alias="_sig_ver")
@@ -130,11 +138,9 @@ class PasswordResetRequest(BaseModel):
 class PasswordResetConfirm(BaseModel):
     email: EmailStr
     code: str = Field(..., pattern=r"^\d{6}$")
-    new_password: str = Field(..., min_length=6, max_length=128)
+    new_password: str = Field(..., min_length=8, max_length=128)
 
     @field_validator("new_password")
     @classmethod
     def validate_password_strength(cls, v):
-        if len(v) < 6:
-            raise ValueError("密码至少6位")
-        return v
+        return _validate_password_strength(v)

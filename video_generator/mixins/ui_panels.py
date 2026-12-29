@@ -1,9 +1,8 @@
 """UI panels mixin - left panel, advanced settings, script/log areas."""
-import os
-import json
+from video_generator.diagnostics import log_swallowed
 import threading
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, messagebox
 
 from video_generator.config import Config
 import video_generator.app_state as app_state
@@ -866,8 +865,7 @@ class UIPanelsMixin:
             interval_hours: 检查间隔(小时),默认24小时
         """
         import threading
-        import time
-        
+
         if not hasattr(self, '_update_check_event'):
             self._update_check_event = threading.Event()
         
@@ -880,58 +878,11 @@ class UIPanelsMixin:
                     self.log("🔄 正在后台检查更新...")
                     from video_generator.auto_updater import check_and_notify_update
                     check_and_notify_update(self.root, auto_check=True, silent=True)
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("ui_panels:UIPanelsMixin.start_periodic_update_check.periodic_check", _diag_exc, "warning")
         
         # 启动后台线程
         check_thread = threading.Thread(target=periodic_check, daemon=True)
         check_thread.start()
         self.log(f"✅ 已启动定时更新检查(每{interval_hours}小时)")
     
-    def show_windows_notification(self, title, message, icon="info"):
-        """显示Windows桌面通知
-        
-        Args:
-            title: 通知标题
-            message: 通知内容
-            icon: 图标类型 (info/warning/error/success)
-        """
-        try:
-            # 尝试使用Windows原生通知
-            from winrt.windows.ui.notifications import ToastNotificationManager, ToastNotification
-            from winrt.windows.data.xml.dom import XmlDocument
-            
-            # 获取模板
-            notifier = ToastNotificationManager.create_toast_notifier()
-            template_type = 0  # ToastText02
-            
-            if icon == "warning":
-                template_type = 1  # ToastWarning
-            elif icon == "error":
-                template_type = 2  # ToastError
-            
-            xml = ToastNotificationManager.get_template_content(template_type)
-            
-            # 设置文本
-            text_elements = xml.get_elements_by_tag_name("text")
-            text_elements[0].append_child(xml.create_text_node(title))
-            text_elements[1].append_child(xml.create_text_node(message))
-            
-            # 创建并显示通知
-            toast = ToastNotification(xml)
-            notifier.show(toast)
-            
-        except ImportError:
-            # 如果winrt不可用,使用简单的tkinter弹窗
-            import tkinter as tk
-            from tkinter import messagebox
-            
-            if icon == "warning":
-                messagebox.showwarning(title, message)
-            elif icon == "error":
-                messagebox.showerror(title, message)
-            else:
-                messagebox.showinfo(title, message)
-        except Exception as e:
-            # 降级到日志提示
-            self.log(f"🔔 {title}: {message}")

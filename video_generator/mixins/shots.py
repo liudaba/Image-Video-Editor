@@ -1,10 +1,67 @@
 """Shot generation mixin - Whisper transcription, prompt generation, theme analysis."""
+from video_generator.diagnostics import log_swallowed
 import os
 import json
 import time
 import threading
 import hashlib
 import re
+
+# P2.1: 预编译热点正则（避免高频文本处理中重复查缓存）
+_RE_HOT_001 = re.compile('[^\\u4e00-\\u9fff\\w]')
+_RE_HOT_002 = re.compile('[\\u4e00-\\u9fff]+')
+_RE_HOT_003 = re.compile(',\\s*,')
+_RE_HOT_004 = re.compile('^\\s*,|,\\s*$')
+_RE_HOT_005 = re.compile('[\\u4e00-\\u9fff]')
+_RE_HOT_006 = re.compile('\\(\\s*:\\s*[\\d.]+\\s*\\)')
+_RE_HOT_007 = re.compile('\\(\\s*\\)')
+_RE_HOT_008 = re.compile('[，]')
+_RE_HOT_009 = re.compile('  +')
+_RE_HOT_010 = re.compile('\\s+,')
+_RE_HOT_011 = re.compile('<unused\\d+>')
+_RE_HOT_012 = re.compile(',\\s*\\.\\s*')
+_RE_HOT_013 = re.compile('\\.\\s*(?=,|$)')
+_RE_HOT_014 = re.compile(r'^[，,。、：:；;\s]+')
+_RE_HOT_015 = re.compile(r'[，,。、：:；;\s]+$')
+_RE_HOT_016 = re.compile('\\(\\s*,\\s*\\)')
+_RE_HOT_017 = re.compile(",?\\s*'s\\s+")
+_RE_HOT_018 = re.compile('\\bbetween\\s+and\\b', re.IGNORECASE)
+_RE_HOT_019 = re.compile('\\bof\\s+on\\b', re.IGNORECASE)
+_RE_HOT_020 = re.compile('\\bwith\\s+and\\b', re.IGNORECASE)
+_RE_HOT_021 = re.compile('\\bfrom\\s+to\\b', re.IGNORECASE)
+_RE_HOT_022 = re.compile('\\band\\s*,', re.IGNORECASE)
+_RE_HOT_023 = re.compile(',\\s*\\band\\s+', re.IGNORECASE)
+_RE_HOT_024 = re.compile('(^|[\\s,(])-\\w{2,}')
+_RE_HOT_025 = re.compile('\\b\\w*ousne\\b')
+_RE_HOT_026 = re.compile('\\b\\w*icne\\b')
+_RE_HOT_027 = re.compile('\\b\\w*fulne\\b')
+_RE_HOT_028 = re.compile('\\b\\w*lessne\\b')
+_RE_HOT_029 = re.compile('\\bemphas\\b', re.IGNORECASE)
+_RE_HOT_030 = re.compile('\\b\\w*ominou\\b', re.IGNORECASE)
+_RE_HOT_031 = re.compile('\\b\\w*debri\\b', re.IGNORECASE)
+_RE_HOT_032 = re.compile('\\bof\\s+and\\b', re.IGNORECASE)
+_RE_HOT_033 = re.compile('\\bof\\s+(\\w+ing)\\b', re.IGNORECASE)
+_RE_HOT_034 = re.compile('\\b(?:of|in|at|on|for|to|from|by|with)\\s*,', re.IGNORECASE)
+_RE_HOT_035 = re.compile('\\]\\s*\\|\\s*')
+_RE_HOT_036 = re.compile(',\\s*,+')
+_RE_HOT_037 = re.compile('^\\s*,\\s*')
+_RE_HOT_038 = re.compile('\\s*,\\s*$')
+_RE_HOT_039 = re.compile('\\s{2,}')
+_RE_HOT_040 = re.compile('\\([^)]*:[\\d.]+\\)')
+_RE_HOT_041 = re.compile('\\[([^]]*):[\\d.]+\\]')
+_RE_HOT_042 = re.compile('\\(\\(([^)]+)\\)\\)')
+_RE_HOT_043 = re.compile('\\(\\s+([a-zA-Z][a-zA-Z\\s]*?)\\s*:\\s*([\\d.]+)\\s*\\)')
+_RE_HOT_044 = re.compile('\\s*,\\s*,\\s*')
+_RE_HOT_045 = re.compile(',?\\s*\\(?\\s*documentary style\\s*\\)?\\s*,?', re.IGNORECASE)
+_RE_HOT_046 = re.compile('[，、,的与和及]')
+_RE_HOT_047 = re.compile('.*?[:：]\\s*')
+_RE_HOT_048 = re.compile('^[\\u4e00-\\u9fff]+$')
+_RE_HOT_049 = re.compile('(\\w+ized)')
+_RE_HOT_050 = re.compile('(\\w+ized)\\s+(\\w+)')
+_RE_HOT_051 = re.compile('\\b\\w+ized\\b')
+_RE_HOT_052 = re.compile('\\[|\\]')
+_RE_HOT_053 = re.compile('\\([^)]*:\\s*1\\.\\d+\\)')
+
 import gc
 import warnings
 from video_generator.mixins.logging import safe_print_exc
@@ -15,41 +72,28 @@ from tkinter import messagebox
 from video_generator.config import Config, get_whisper_model_path, get_http_session
 from video_generator.cache import prompt_cache, image_cache
 from video_generator.ollama_client import (
-    call_ollama_model,
     call_ollama_single,
     get_available_models,
     warmup_model,
     is_llm_available,
     check_ollama_available,
     try_start_ollama_service,
-    check_model_gpu_status,
+    check_model_gpu_status
 )
 from video_generator.templates import PromptTemplates
 from video_generator.app_state import set_ollama_available_global
 
 try:
-    from video_generator.enhanced_content_recognition import (
-        get_enhanced_recognizer,
-        EnhancedContentRecognizer,
-        COUNTRY_MAPPING,
-        REGION_MAPPING,
-        CITY_MAPPING,
-        ORGANIZATION_MAPPING,
-        MILITARY_MAPPING,
-        CONTENT_TYPE_KEYWORDS,
-    )
+    from video_generator.enhanced_content_recognition import get_enhanced_recognizer
     ENHANCED_RECOGNITION_AVAILABLE = True
 except ImportError:
     ENHANCED_RECOGNITION_AVAILABLE = False
 
-try:
-    from video_generator.arv_optimization import get_arv_prompter
-    ARV_OPTIMIZATION_AVAILABLE = True
-except ImportError:
-    ARV_OPTIMIZATION_AVAILABLE = False
+# ARV 写实提示词由 prompts_arv.ARVPromptTemplates 与大模型生成，不依赖已移除的旧优化模块
+ARV_OPTIMIZATION_AVAILABLE = True
 
 try:
-    from video_generator.prompts_arv import ARVPromptTemplates, quick_generate_arv_prompt
+    from video_generator.prompts_arv import ARVPromptTemplates
     ARV_PROMPTS_AVAILABLE = True
 except ImportError:
     ARV_PROMPTS_AVAILABLE = False
@@ -139,14 +183,6 @@ _SIMPLIFIED_TO_TRADITIONAL = {
     '挽': '輓', '搓': '撚', '拟': '擬', '毁': '毀', '涂': '塗', '泼': '潑',
 }
 
-def _is_traditional_conversion(old, new):
-    if old == new:
-        return True
-    converted = ''.join(_SIMPLIFIED_TO_TRADITIONAL.get(c, c) for c in old)
-    if converted == new:
-        return True
-    return False
-
 # 补充 _SIMPLIFIED_TO_TRADITIONAL 中遗漏的常见繁简映射
 _SIMPLIFIED_TO_TRADITIONAL.update({
     '对': '對', '单': '單', '忧': '憂', '舱': '艙', '钉': '釘',
@@ -181,110 +217,16 @@ def _ensure_simplified_chinese(text):
     if _opencc_available and _opencc_converter:
         try:
             return _opencc_converter.convert(text)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("shots:_ensure_simplified_chinese", _diag_exc, "warning")
     return ''.join(_TRADITIONAL_TO_SIMPLIFIED.get(c, c) for c in text)
-
-_ENTITY_COUNTRY_MAPPING = {
-    '伊朗': 'Iran, Iranian', '美国': 'USA, American', '美國': 'USA, American', '中国': 'China, Chinese', '中國': 'China, Chinese',
-    '俄罗斯': 'Russia, Russian', '俄羅斯': 'Russia, Russian', '以色列': 'Israel, Israeli', '日本': 'Japan, Japanese',
-    '英国': 'UK, British', '英國': 'UK, British', '法国': 'France, French', '法國': 'France, French', '德国': 'Germany, German', '德國': 'Germany, German',
-    '朝鲜': 'North Korea, Korean', '朝鮮': 'North Korea, Korean', '北韩': 'North Korea, Korean', '北韓': 'North Korea, Korean',
-    '韩国': 'South Korea, Korean', '韓國': 'South Korea, Korean', '南韩': 'South Korea, Korean', '南韓': 'South Korea, Korean',
-    '乌克兰': 'Ukraine, Ukrainian', '烏克蘭': 'Ukraine, Ukrainian', '欧洲': 'Europe, European', '歐洲': 'Europe, European',
-    '中东': 'Middle East', '中東': 'Middle East', '亚洲': 'Asia, Asian', '亞洲': 'Asia, Asian',
-    '厄立特里亚': 'Eritrea, Eritrean', '厄利垂亞': 'Eritrea, Eritrean', '俄利特里亞': 'Eritrea, Eritrean',
-    '埃塞俄比亚': 'Ethiopia, Ethiopian', '埃塞俄比亞': 'Ethiopia, Ethiopian', '衣索比亞': 'Ethiopia, Ethiopian',
-    '索马里': 'Somalia, Somali', '索馬里': 'Somalia, Somali',
-    '苏丹': 'Sudan, Sudanese', '蘇丹': 'Sudan, Sudanese',
-    '南非': 'South Africa, South African',
-    '埃及': 'Egypt, Egyptian',
-}
-
-_ENTITY_MILITARY_MAPPING = {
-    '革命卫队': 'Islamic Revolutionary Guard Corps, IRGC, Iranian military',
-    '革命衛隊': 'Islamic Revolutionary Guard Corps, IRGC, Iranian military',
-    '伊朗革命卫队': 'Islamic Revolutionary Guard Corps, IRGC, Iranian military',
-    '美军': 'US military, American forces', '美軍': 'US military, American forces', '美军方': 'US military, Pentagon',
-    '军队': 'military, armed forces, troops', '軍隊': 'military, armed forces, troops', '部队': 'troops, military unit', '部隊': 'troops, military unit',
-    '海军': 'navy, naval forces', '海軍': 'navy, naval forces', '空军': 'air force, aviation', '空軍': 'air force, aviation',
-    '陆军': 'army, ground forces', '陸軍': 'army, ground forces', '导弹': 'missile, rocket', '導彈': 'missile, rocket',
-    '无人机': 'drone, UAV', '無人機': 'drone, UAV', '战斗机': 'fighter jet, aircraft', '戰鬥機': 'fighter jet, aircraft',
-    '航母': 'aircraft carrier', '军舰': 'warship, naval vessel', '軍艦': 'warship, naval vessel',
-    '武器': 'weapons, armaments', '军事': 'military, armed', '軍事': 'military, armed',
-    '国防部': 'Ministry of Defense, Pentagon', '國防部': 'Ministry of Defense, Pentagon', '五角大楼': 'Pentagon, US Defense Department', '五角大樓': 'Pentagon, US Defense Department',
-}
-
-_ENTITY_POLITICAL_MAPPING = {
-    '政府': 'government, officials', '总统': 'president, head of state', '總統': 'president, head of state',
-    '总理': 'prime minister', '總理': 'prime minister', '首相': 'prime minister',
-    '外交部': 'foreign ministry, diplomatic', '联合国': 'United Nations, UN', '聯合國': 'United Nations, UN',
-    '安理会': 'UN Security Council', '安理會': 'UN Security Council', '北约': 'NATO, NATO alliance', '北約': 'NATO, NATO alliance',
-    '欧盟': 'European Union, EU', '歐盟': 'European Union, EU', '国会': 'congress, parliament', '國會': 'congress, parliament',
-    '议会': 'parliament, legislative', '議會': 'parliament, legislative', '政党': 'political party', '政黨': 'political party',
-    '官员': 'officials, authorities', '官員': 'officials, authorities', '发言人': 'spokesperson, official spokesperson', '發言人': 'spokesperson, official spokesperson',
-}
-
-_ENTITY_EVENT_MAPPING = {
-    '战争': 'war, warfare, conflict', '戰爭': 'war, warfare, conflict', '冲突': 'conflict, clash', '衝突': 'conflict, clash',
-    '战斗': 'battle, combat, fighting', '戰鬥': 'battle, combat, fighting', '袭击': 'attack, strike, assault', '襲擊': 'attack, strike, assault',
-    '爆炸': 'explosion, blast', '发射': 'launch', '發射': 'launch',
-    '试射': 'test, missile test', '試射': 'test, missile test', '军演': 'military exercise, drill', '軍演': 'military exercise, drill',
-    '谈判': 'negotiation, talks', '談判': 'negotiation, talks', '会议': 'meeting, conference', '會議': 'meeting, conference',
-    '声明': 'statement, announcement', '聲明': 'statement, announcement', '宣布': 'announcement, declare',
-    '签署': 'signing, agreement', '簽署': 'signing, agreement', '协议': 'agreement, deal, pact', '協議': 'agreement, deal, pact',
-    '制裁': 'sanctions, embargo', '援助': 'aid, assistance',
-}
-
-_ENTITY_LOCATION_MAPPING = {
-    '基地': 'base, military base', '机场': 'airport, air base', '機場': 'airport, air base',
-    '港口': 'port, harbor, naval base', '城市': 'city, urban',
-    '农村': 'rural, countryside', '農村': 'rural, countryside', '山区': 'mountain, mountainous', '山區': 'mountain, mountainous',
-    '沙漠': 'desert', '海边': 'coastal, seaside', '海邊': 'coastal, seaside',
-    '海峡': 'strait, waterway', '海峽': 'strait, waterway', '油田': 'oil field, oil facility',
-    '核设施': 'nuclear facility', '核設施': 'nuclear facility', '工厂': 'factory, facility', '工廠': 'factory, facility',
-    '大使馆': 'embassy', '大使館': 'embassy', '领事馆': 'consulate', '領事館': 'consulate',
-}
-
-_ENTITY_MEDIA_MAPPING = {
-    '新闻': 'news, news report, breaking news', '新聞': 'news, news report, breaking news', '记者': 'journalist, reporter', '記者': 'journalist, reporter',
-    '主持人': 'anchor, presenter', '直播': 'live broadcast, livestream',
-    '报道': 'report, coverage', '報道': 'report, coverage', '采访': 'interview', '採訪': 'interview',
-    '发布会': 'press conference', '發布會': 'press conference', '声明': 'official statement', '聲明': 'official statement',
-}
-
-_ENTITY_GENERIC_KEYWORDS = {
-    '今天': 'today, current events, breaking news',
-    '消息': 'news, information, report',
-    '全球': 'global, worldwide, international',
-    '牵动': 'impact, concern, attention', '牽動': 'impact, concern, attention',
-    '最新': 'latest, recent, breaking',
-    '关注': 'attention, focus, interest', '關注': 'attention, focus, interest',
-    '热点': 'hot topic, trending, viral', '熱點': 'hot topic, trending, viral',
-    '重大': 'major, significant, important',
-    '紧急': 'urgent, emergency, breaking', '緊急': 'urgent, emergency, breaking',
-    '刚刚': 'just happened, breaking, latest', '剛剛': 'just happened, breaking, latest',
-    '最新消息': 'breaking news, latest update, recent development',
-    '据报道': 'according to reports, sources say', '據報道': 'according to reports, sources say',
-    '业内人士': 'industry sources, experts, insiders', '業內人士': 'industry sources, experts, insiders',
-}
-
-_ENTITY_ALL_MAPPINGS = [
-    (_ENTITY_MILITARY_MAPPING, 'military'),
-    (_ENTITY_POLITICAL_MAPPING, 'political'),
-    (_ENTITY_EVENT_MAPPING, 'event'),
-    (_ENTITY_LOCATION_MAPPING, 'location'),
-    (_ENTITY_COUNTRY_MAPPING, 'country'),
-    (_ENTITY_MEDIA_MAPPING, 'media'),
-    (_ENTITY_GENERIC_KEYWORDS, 'generic'),
-]
 
 _TRANSLATION_MAPPING = {
     '人': 'person', '男人': 'man', '女人': 'woman', '老人': 'elderly person',
     '小孩': 'child', '年轻人': 'young person', '学生': 'student', '医生': 'doctor',
     '护士': 'nurse', '警察': 'police officer', '军人': 'soldier', '教师': 'teacher',
     '记者': 'journalist', '商人': 'businessman', '科学家': 'scientist',
-    '工程师': 'engineer', '运动员': 'athlete', '演员': 'actor', '歌手': 'singer',
+    '工程师': 'engineer', '运动员': 'athlete', '演员': 'actor',
     '总统': 'president', '总理': 'prime minister', '部长': 'minister',
     '司令': 'commander', '长官': 'officer', '領導人': 'leader',
     '人群': 'crowd', '群众': 'people', '群眾': 'people',
@@ -297,9 +239,9 @@ _TRANSLATION_MAPPING = {
     '城市': 'city', '城镇': 'town', '农村': 'countryside', '乡村': 'village',
     '街道': 'street', '道路': 'road', '商场': 'shopping mall', '餐厅': 'restaurant',
     '医院': 'hospital', '学校': 'school', '工厂': 'factory', '办公室': 'office',
-    '图书馆': 'library', '公园': 'park', '海滩': 'beach', '山': 'mountain',
-    '河': 'river', '湖': 'lake', '海': 'sea', '森林': 'forest',
-    '草原': 'grassland', '沙漠': 'desert', '房间': 'room', '楼': 'building',
+    '图书馆': 'library', '公园': 'park', '山': 'mountain',
+ '湖': 'lake', '海': 'sea', '森林': 'forest',
+ '沙漠': 'desert', '房间': 'room', '楼': 'building',
     '机场': 'airport', '车站': 'station', '码头': 'dock',
     '城鎮': 'town', '農村': 'countryside', '鄉村': 'village',
     '商場': 'shopping mall', '餐廳': 'restaurant',
@@ -307,7 +249,7 @@ _TRANSLATION_MAPPING = {
     '圖書館': 'library', '公園': 'park', '海灘': 'beach',
     '房間': 'room', '樓': 'building',
     '機場': 'airport', '車站': 'station', '碼頭': 'dock',
-    '伊朗': 'Iran', '美国': 'United States', '中国': 'China', '俄罗斯': 'Russia',
+ '美国': 'United States', '中国': 'China', '俄罗斯': 'Russia',
     '欧洲': 'Europe', '亚洲': 'Asia', '中东': 'Middle East',
     '美國': 'United States', '中國': 'China', '俄羅斯': 'Russia',
     '歐洲': 'Europe', '亞洲': 'Asia', '中東': 'Middle East',
@@ -335,12 +277,12 @@ _TRANSLATION_MAPPING = {
     '黃昏': 'dusk',
     '晴天': 'sunny', '雨天': 'rainy', '雪天': 'snowy', '阴天': 'cloudy',
     '陰天': 'cloudy',
-    '紧张': 'tense', '危机': 'crisis', '危险': 'dangerous',
+ '危机': 'crisis', '危险': 'dangerous',
     '平静': 'peaceful', '安静': 'quiet', '宁静': 'serene',
     '高兴': 'happy', '快乐': 'joyful', '开心': 'cheerful',
     '悲伤': 'sad', '难过': 'sad', '伤心': 'heartbreaking',
-    '愤怒': 'angry', '生气': 'furious', '害怕': 'scared', '恐惧': 'fearful',
-    '緊張': 'tense', '危機': 'crisis', '危險': 'dangerous',
+    '愤怒': 'angry', '生气': 'furious', '恐惧': 'fearful',
+ '危機': 'crisis', '危險': 'dangerous',
     '平靜': 'peaceful', '安靜': 'quiet', '寧靜': 'serene',
     '高興': 'happy', '快樂': 'joyful', '開心': 'cheerful',
     '悲傷': 'sad', '難過': 'sad', '傷心': 'heartbreaking',
@@ -376,7 +318,7 @@ _TRANSLATION_MAPPING = {
     '武装': 'armed forces', '枪杆': 'military power',
     '权力': 'power, authority', '政权': 'regime',
     '反对派': 'opposition', '选票': 'ballot, voting',
-    '合法性': 'legitimacy', '崩盘': 'collapse',
+    '合法性': 'legitimacy',
     '难民': 'refugee', '流亡': 'exile',
     '审判': 'trial', '司法': 'judiciary',
     # 经济/金融/就业
@@ -398,25 +340,25 @@ _TRANSLATION_MAPPING = {
     '翻译': 'translation', '设计': 'design',
     '机器人': 'robot', '互联网': 'internet',
     # 情绪/基调补充
-    '冷静': 'calm, composed', '坚定': 'firm, resolute',
+
     '审慎': 'prudent, cautious', '务实': 'pragmatic',
-    '理性': 'rational', '思辨': 'contemplative',
-    '贪婪': 'greedy', '算计': 'calculating',
-    '危急': 'critical, dire', '动荡': 'turbulent',
-    '阴沉': 'gloomy', '沉闷': 'dull, oppressive',
-    '严肃': 'serious, solemn', '紧张': 'tense, intense', '危急': 'critical, urgent', '贪婪': 'greedy, avaricious', '压抑': 'oppressive, stifling', '绝望': 'desperate, hopeless', '阴沉': 'gloomy, sinister', '动荡': 'turbulent, volatile', '悲凉': 'desolate, sorrowful', '算计': 'calculating, scheming', '沉闷': 'dull, stifling', '思辨': 'contemplative, thoughtful', '激昂': 'passionate, stirring',
+    '理性': 'rational',
+
+
+
+    '严肃': 'serious, solemn', '紧张': 'tense, intense', '贪婪': 'greedy, avaricious', '阴沉': 'gloomy, sinister', '动荡': 'turbulent, volatile', '悲凉': 'desolate, sorrowful', '算计': 'calculating, scheming', '沉闷': 'dull, stifling',
     '紧张, 危急': 'critical, urgent', '紧张, 贪婪': 'greedy, intense', '紧张, 压抑': 'oppressive, stifling', '紧张, 绝望': 'desperate, hopeless', '紧张, 阴沉': 'gloomy, sinister', '紧张, 动荡': 'turbulent, volatile', '紧张, 悲凉': 'desolate, sorrowful', '紧张, 算计': 'calculating, scheming', '紧张, 沉闷': 'dull, stifling', '紧张, 思辨': 'contemplative, thoughtful',
     '严肃, 冷峻': 'stern, austere', '严肃, 庄重': 'solemn, dignified', '严肃, 审慎': 'prudent, measured', '严肃, 沉思': 'pensive, reflective', '严肃, 凛然': 'grave, formidable',
     '悲壮, 崇高': 'tragic, heroic', '悲壮, 无助': 'helpless, devastated', '悲壮, 凄凉': 'bleak, desolate', '悲壮, 壮烈': 'heroic, valiant',
     '激昂, 自豪': 'proud, triumphant', '激昂, 热血': 'fervent, passionate', '激昂, 振奋': 'inspiring, uplifting', '激昂, 雄壮': 'majestic, grand',
     '温馨, 柔和': 'warm, tender', '温馨, 感动': 'touching, heartfelt', '温馨, 喜悦': 'joyful, blissful', '温馨, 宁静': 'serene, peaceful',
     '沉重, 悲痛': 'grief-stricken, mournful', '沉重, 压抑': 'heavy, oppressive', '沉重, 无奈': 'helpless, resigned', '沉重, 愧疚': 'remorseful, guilty',
-    '温馨': 'warm, tender', '轻松': 'relaxed, lighthearted', '悲壮': 'tragic, heroic',
+ '悲壮': 'tragic, heroic',
     '沉重': 'heavy, somber', '振奋': 'inspiring, uplifting', '冷静': 'calm, composed',
     '焦虑': 'anxious, worried', '绝望': 'desperate, hopeless', '坚定': 'resolute, determined',
     '讽刺': 'ironic, satirical', '震撼': 'shocking, impactful', '忧郁': 'melancholic, gloomy',
     '激愤': 'indignant, outraged', '沉稳': 'steady, composed', '压抑': 'oppressive, stifling',
-    '肃穆': 'solemn, reverent', '凝重': 'grave, dignified', '犀利': 'sharp, incisive',
+    '肃穆': 'solemn, reverent', '犀利': 'sharp, incisive',
     '嚴肅': 'serious, solemn', '緊張': 'tense, intense', '危急': 'critical, urgent', '貪婪': 'greedy, avaricious', '壓抑': 'oppressive, stifling', '絕望': 'desperate, hopeless', '陰沉': 'gloomy, sinister', '動蕩': 'turbulent, volatile', '悲涼': 'desolate, sorrowful', '算計': 'calculating, scheming', '沉悶': 'dull, stifling', '思辨': 'contemplative, thoughtful', '激昂': 'passionate, stirring',
     '緊張, 危急': 'critical, urgent', '緊張, 貪婪': 'greedy, intense', '緊張, 壓抑': 'oppressive, stifling', '緊張, 絕望': 'desperate, hopeless', '緊張, 陰沉': 'gloomy, sinister', '緊張, 動蕩': 'turbulent, volatile', '緊張, 悲涼': 'desolate, sorrowful', '緊張, 算計': 'calculating, scheming', '緊張, 沉悶': 'dull, stifling', '緊張, 思辨': 'contemplative, thoughtful',
     '溫馨': 'warm, tender', '輕鬆': 'relaxed, lighthearted', '冷靜': 'calm, composed',
@@ -606,7 +548,7 @@ def _auto_correct_asr(text, known_entities):
         for elen in sorted(entity_lens, reverse=True):
             for i in range(len(text) - elen + 1):
                 word = text[i:i+elen]
-                if not re.match(r'^[\u4e00-\u9fff]+$', word):
+                if not _RE_HOT_048.match(word):
                     continue
                 if word in long_entities:
                     continue
@@ -677,8 +619,8 @@ class ShotsMixin:
             _cuda_available = torch.cuda.is_available()
             if _cuda_available:
                 torch.cuda.synchronize()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("shots:ShotsMixin._safe_release_whisper_gpu", _diag_exc, "debug")
 
         if not hasattr(self, 'whisper_model') or self.whisper_model is None:
             return
@@ -688,22 +630,22 @@ class ShotsMixin:
             self.whisper_model = None
             self._whisper_on_gpu = False
             self._whisper_model_size = None
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("shots:ShotsMixin._safe_release_whisper_gpu", _diag_exc, "warning")
 
         if not skip_gc:
             try:
                 gc.collect()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._safe_release_whisper_gpu", _diag_exc, "debug")
 
         if _cuda_available:
             try:
                 import torch
                 torch.cuda.empty_cache()
                 torch.cuda.synchronize()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._safe_release_whisper_gpu", _diag_exc, "debug")
 
     def _get_current_model(self):
         return (self.ollama_model_var.get() if hasattr(self, 'ollama_model_var') else None) or "gemma3:4b"
@@ -960,8 +902,8 @@ class ShotsMixin:
         """
         if not text_a or not text_b:
             return 0.0
-        a_clean = re.sub(r'[^\u4e00-\u9fff\w]', '', text_a.lower())
-        b_clean = re.sub(r'[^\u4e00-\u9fff\w]', '', text_b.lower())
+        a_clean = _RE_HOT_001.sub('', text_a.lower())
+        b_clean = _RE_HOT_001.sub('', text_b.lower())
         if not a_clean or not b_clean:
             return 0.0
         
@@ -1007,14 +949,18 @@ class ShotsMixin:
             return [''] * num_parts
         sentences = re.split(r'([。.！!？?；;])', desc)
         merged = []
-        buf = ''
+        # P2.1: 用列表缓冲 + 一次性 join，避免长文本逐句 += 的 O(n²) 拷贝
+        buf_parts = []
         for seg in sentences:
-            buf += seg
-            if seg in '\u3002.\uff01\uff1f\uff1b' and buf.strip():
-                merged.append(buf.strip())
-                buf = ''
-        if buf.strip():
-            merged.append(buf.strip())
+            buf_parts.append(seg)
+            if seg in '\u3002.\uff01\uff1f\uff1b':
+                sentence = ''.join(buf_parts).strip()
+                if sentence:
+                    merged.append(sentence)
+                buf_parts = []
+        tail = ''.join(buf_parts).strip()
+        if tail:
+            merged.append(tail)
         if not merged:
             sub = re.split(r'[，,、]', desc)
             merged = [s.strip() for s in sub if s.strip()]
@@ -1097,15 +1043,15 @@ class ShotsMixin:
             try:
                 from video_generator.model_profiles import detect_model_type
                 model_type = detect_model_type(mn)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._regenerate_prompt_for_split_shot", _diag_exc, "warning")
 
         angle = self._CAMERA_ANGLES[part_index % len(self._CAMERA_ANGLES)]
         lighting = self._LIGHTING_STYLES[(part_index + 1) % len(self._LIGHTING_STYLES)]
         composition = self._COMPOSITION_TYPES[(part_index + 2) % len(self._COMPOSITION_TYPES)]
 
         translated_tone = self._translate_to_english(visual_tone) if visual_tone else ''
-        if translated_tone and re.search(r'[\u4e00-\u9fff]', translated_tone):
+        if translated_tone and _RE_HOT_005.search(translated_tone):
             translated_tone = ''
 
         orig_desc = orig_shot.get('description', '')
@@ -1123,10 +1069,10 @@ class ShotsMixin:
                 result_parts.append(f"with a {tone_str.lower()} atmosphere")
             result_parts.append(f"{lighting.lower()} lighting")
             result = '. '.join(p.strip() for p in result_parts if p.strip())
-            result = re.sub(r'[\u4e00-\u9fff]+', '', result)
-            result = re.sub(r'\([^)]*:[\d.]+\)', lambda m: m.group(0).split(':')[0].strip('()'), result)
-            result = re.sub(r'\[([^]]*):[\d.]+\]', r'\1', result)
-            result = re.sub(r'\(\(([^)]+)\)\)', r'\1', result)
+            result = _RE_HOT_002.sub('', result)
+            result = _RE_HOT_040.sub(lambda m: m.group(0).split(':')[0].strip('()'), result)
+            result = _RE_HOT_041.sub(r'\1', result)
+            result = _RE_HOT_042.sub(r'\1', result)
             return result if result else orig_prompt
 
         existing_lower = set(k.strip().lower() for k in orig_prompt.split(',') if len(k.strip()) > 2)
@@ -1150,7 +1096,7 @@ class ShotsMixin:
                         parts.append(kw)
 
             theme_translated = self._translate_to_english(core_theme) if core_theme else ''
-            if theme_translated and not re.search(r'[\u4e00-\u9fff]', theme_translated) and theme_translated.lower() not in orig_prompt.lower():
+            if theme_translated and not _RE_HOT_005.search(theme_translated) and theme_translated.lower() not in orig_prompt.lower():
                 parts.append(theme_translated)
         else:
             if core_parts:
@@ -1160,9 +1106,9 @@ class ShotsMixin:
             parts.append(translated_tone)
 
         result = ', '.join(parts)
-        result = re.sub(r'[\u4e00-\u9fff]+', '', result)
-        result = re.sub(r',\s*,', ',', result)
-        result = re.sub(r'^\s*,|,\s*$', '', result)
+        result = _RE_HOT_002.sub('', result)
+        result = _RE_HOT_003.sub(',', result)
+        result = _RE_HOT_004.sub('', result)
         seen = set()
         deduped = []
         for p in result.split(','):
@@ -1213,7 +1159,7 @@ class ShotsMixin:
         keeper_prompt = keeper_shot.get('prompt_en', '')
         visual_tone = keeper_shot.get('visual_tone', '')
         translated_tone = self._translate_to_english(visual_tone) if visual_tone else ''
-        if translated_tone and re.search(r'[\u4e00-\u9fff]', translated_tone):
+        if translated_tone and _RE_HOT_005.search(translated_tone):
             translated_tone = ''
 
         model_type = "sd15"
@@ -1222,8 +1168,8 @@ class ShotsMixin:
             try:
                 from video_generator.model_profiles import detect_model_type
                 model_type = detect_model_type(mn)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._regenerate_prompt_for_merged_shot", _diag_exc, "warning")
 
         desc_keywords = self._extract_visual_keywords_from_description(merged_description)
 
@@ -1234,16 +1180,16 @@ class ShotsMixin:
                 if desc_words:
                     result_parts.append(f"A scene showing {' and '.join(desc_words[:5])}")
             if keeper_prompt:
-                cleaned_keeper = re.sub(r'\([^)]*:[\d.]+\)', lambda m: m.group(0).split(':')[0].strip('()'), keeper_prompt)
-                cleaned_keeper = re.sub(r'\[([^]]*):[\d.]+\]', r'\1', cleaned_keeper)
-                cleaned_keeper = re.sub(r'\(\(([^)]+)\)\)', r'\1', cleaned_keeper)
+                cleaned_keeper = _RE_HOT_040.sub(lambda m: m.group(0).split(':')[0].strip('()'), keeper_prompt)
+                cleaned_keeper = _RE_HOT_041.sub(r'\1', cleaned_keeper)
+                cleaned_keeper = _RE_HOT_042.sub(r'\1', cleaned_keeper)
                 keeper_words = [w.strip() for w in cleaned_keeper.replace(',', ' and').split(' and') if w.strip()]
                 if keeper_words:
                     result_parts.append(f"featuring {' and '.join(keeper_words[:6])}")
             if translated_tone:
                 result_parts.append(f"with a {translated_tone.lower()} atmosphere")
             result = '. '.join(p.strip() for p in result_parts if p.strip())
-            result = re.sub(r'[\u4e00-\u9fff]+', '', result)
+            result = _RE_HOT_002.sub('', result)
             return result if result else keeper_prompt
 
         parts = []
@@ -1255,9 +1201,9 @@ class ShotsMixin:
             parts.append(translated_tone)
 
         result = ', '.join(parts)
-        result = re.sub(r'[\u4e00-\u9fff]+', '', result)
-        result = re.sub(r',\s*,', ',', result)
-        result = re.sub(r'^\s*,|,\s*$', '', result)
+        result = _RE_HOT_002.sub('', result)
+        result = _RE_HOT_003.sub(',', result)
+        result = _RE_HOT_004.sub('', result)
         return result if result else keeper_prompt
 
     def _merge_shots(self, shots, keep_idx, remove_idx):
@@ -1303,235 +1249,6 @@ class ShotsMixin:
     # 第四部分：分镜创建与管理 (行 3422-3840)
     # =======================================================================
 
-
-
-    def _merge_semantic_segments(self, segments):
-        """基于大模型语义理解划分分镜
-        
-        策略：
-        1. 将Whisper片段拼接为完整文本
-        2. 大模型添加标点符号，并按标点/语义划分分镜
-        3. 将划分结果映射回时间戳
-        4. 如果大模型不可用，回退到规则合并
-        """
-        if not segments or len(segments) <= 1:
-            return segments
-        
-        try:
-            if not is_llm_available():
-                return segments
-            model = self._get_current_model()
-            
-            indexed_lines = []
-            for i, seg in enumerate(segments):
-                text = seg['text'].strip()
-                start = seg['start']
-                end = seg['end']
-                duration = end - start
-                indexed_lines.append(f"[{i}] ({start:.1f}s-{end:.1f}s, {duration:.1f}s) {text}")
-            
-            segments_text = "\n".join(indexed_lines)
-            
-            system_prompt = """你是视频分镜编辑。你的任务是将语音识别产生的无标点碎片文本，添加标点符号后按语义划分分镜。
-
-【规则】
-1. 先为整个文本添加正确的标点符号（逗号、句号、问号等）
-2. 然后按标点符号和语义完整性划分分镜
-3. 每个分镜必须是一句或几句话构成的完整语义段落
-4. 每个分镜时长建议3-10秒，最短不少于2.5秒
-5. 只能合并相邻片段，不能拆分或重排
-6. 同时纠正明显的语音识别错误（如同音字、人名错字）
-7. 过短的片段（<2.5秒）必须与相邻片段合并，确保每个分镜都有足够的展示时间
-
-【输出格式】严格输出JSON数组，每个元素包含：
-- "range": [起始片段索引, 结束片段索引]（包含两端）
-- "text": 添加标点后的分镜文本
-
-示例输出：
-[{"range":[0,2],"text":"回看这些年，商界的风云变幻，地产大佬们的境遇真可谓是同行不同命。"},{"range":[3,5],"text":"如果我们把这些曾经叱咤风云的人物放在一张坐标图上，你会发现，虽然大家都曾站在财富的巅峰，但现在的处境却天差地别。"}]
-
-重要：
-- range必须覆盖所有片段索引，不遗漏不重复
-- text必须包含正确的标点符号
-- 纠正明显的语音识别错误"""
-
-            user_prompt = f"以下是{len(segments)}个语音片段，请添加标点并按语义划分分镜：\n\n{segments_text}"
-            
-            result_text, _ = call_ollama_single(
-                model=model,
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                log_callback=self.log,
-                num_predict=4000,
-                num_ctx=8192,
-                llm_config=getattr(self, 'current_llm_config', None),
-                timeout=Config.API_TIMEOUT_LLM_ANALYSIS,
-                cancel_check=lambda: not self.task_running
-            )
-            
-            if not result_text:
-                raise ValueError("大模型调用失败")
-            
-            raw_output = result_text.strip()
-            
-            
-            json_match = re.search(r'\[.*\]', raw_output, re.DOTALL)
-            if not json_match:
-                raise ValueError("大模型未返回有效JSON")
-            
-            merge_plan = json.loads(json_match.group())
-            
-            if not isinstance(merge_plan, list) or not merge_plan:
-                raise ValueError("合并计划格式无效")
-            
-            merged = []
-            covered = set()
-            for item in merge_plan:
-                if not isinstance(item, dict):
-                    continue
-                range_info = item.get('range', item.get('index', []))
-                punctuated_text = item.get('text', '')
-                
-                if not isinstance(range_info, list) or len(range_info) != 2:
-                    continue
-                
-                start_idx, end_idx = int(range_info[0]), int(range_info[1])
-                start_idx = max(0, min(start_idx, len(segments) - 1))
-                end_idx = max(start_idx, min(end_idx, len(segments) - 1))
-                
-                if not punctuated_text:
-                    punctuated_text = ""
-                    for j in range(start_idx, end_idx + 1):
-                        punctuated_text += segments[j]['text'].strip()
-                
-                merged_start = segments[start_idx]['start']
-                merged_end = segments[end_idx]['end']
-                
-                for j in range(start_idx, end_idx + 1):
-                    covered.add(j)
-                
-                merged.append({
-                    'text': punctuated_text,
-                    'start': merged_start,
-                    'end': merged_end,
-                })
-            
-            for j in range(len(segments)):
-                if j not in covered:
-                    merged.append({
-                        'text': segments[j]['text'].strip(),
-                        'start': segments[j]['start'],
-                        'end': segments[j]['end'],
-                    })
-            
-            merged.sort(key=lambda x: x['start'])
-            
-            deduped = []
-            for item in merged:
-                if deduped:
-                    prev = deduped[-1]
-                    if item['start'] < prev['end']:
-                        if item['end'] > prev['end']:
-                            item['start'] = prev['end']
-                        else:
-                            continue
-                if item['end'] > item['start']:
-                    deduped.append(item)
-            
-            merged = deduped
-            
-            self.log(f"   ✅ 大模型语义划分: {len(segments)} → {len(merged)} 个分镜")
-            return merged
-            
-        except Exception as e:
-            self._log_exception(f"   ⚠️ 大模型语义划分失败，回退到规则合并", e)
-            return self._rule_based_merge(segments)
-    
-
-    def _rule_based_merge(self, segments):
-        """规则合并：大模型不可用时的回退方案
-        
-        策略：
-        1. 过短的片段（< 2.5秒）与相邻片段合并
-        2. 语义不完整的片段（只有连词/过渡词）与下一个片段合并
-        3. 二次合并：合并后仍过短的片段继续合并
-        """
-        if not segments or len(segments) <= 1:
-            return segments
-        
-        incomplete_words = {
-            '然而', '但是', '不过', '而且', '因此', '所以', '于是',
-            '同时', '另外', '此外', '并且', '接着', '然后',
-            '其实', '实际上', '当然', '总之', '说到底', '归根结底',
-            '相比之下', '换句话说', '也就是说', '不仅如此',
-            '更重要的是', '值得注意的是', '事实上',
-            '先聊聊', '再看看', '还有', '比如', '例如',
-            '而', '但', '又', '且', '则',
-        }
-        
-        merged = []
-        i = 0
-        while i < len(segments):
-            seg = segments[i]
-            text = seg['text'].strip()
-            duration = seg['end'] - seg['start']
-            
-            should_merge = False
-            
-            if duration < 2.5:
-                should_merge = True
-            
-            if text in incomplete_words:
-                should_merge = True
-            
-            if len(text) <= 3 and text not in {'是的', '没错', '对', '好'}:
-                should_merge = True
-            
-            if should_merge and merged:
-                last = merged[-1]
-                last['text'] = last['text'] + text
-                last['end'] = seg['end']
-                i += 1
-                continue
-            
-            if should_merge and not merged and i + 1 < len(segments):
-                next_seg = segments[i + 1]
-                merged.append({
-                    'text': text + next_seg['text'].strip(),
-                    'start': seg['start'],
-                    'end': next_seg['end'],
-                })
-                i += 2
-                continue
-            
-            merged.append({
-                'text': text,
-                'start': seg['start'],
-                'end': seg['end'],
-            })
-            i += 1
-        
-        if len(merged) > 1:
-            final = [merged[0]]
-            for j in range(1, len(merged)):
-                prev = final[-1]
-                curr = merged[j]
-                prev_duration = prev['end'] - prev['start']
-                if prev_duration < 3.0:
-                    prev['text'] = prev['text'] + curr['text'].strip()
-                    prev['end'] = curr['end']
-                else:
-                    final.append(curr)
-            if len(final) > 1:
-                last = final[-1]
-                prev = final[-2]
-                if (last['end'] - last['start']) < 3.0:
-                    prev['text'] = prev['text'] + last['text'].strip()
-                    prev['end'] = last['end']
-                    final.pop()
-            merged = final
-        
-        return merged
 
 
     def _review_narrative_coherence(self, pregenerated_prompts, final_tasks):
@@ -1759,11 +1476,11 @@ class ShotsMixin:
                         pattern = r'\b' + re.escape(elem) + r'\b'
                         new_prompt = re.sub(pattern, replacement, new_prompt, count=1, flags=re.IGNORECASE)
                 if new_prompt != curr_prompt:
-                    new_prompt = re.sub(r'(\w+ized)', lambda m: m.group(0).replace('ized', ''), new_prompt)
-                    new_prompt = re.sub(r'(\w+ized)\s+(\w+)', r'\2', new_prompt)
-                    new_prompt = re.sub(r'\b\w+ized\b', '', new_prompt)
-                    new_prompt = re.sub(r'\s{2,}', ' ', new_prompt)
-                    new_prompt = re.sub(r',\s*,', ',', new_prompt)
+                    new_prompt = _RE_HOT_049.sub(lambda m: m.group(0).replace('ized', ''), new_prompt)
+                    new_prompt = _RE_HOT_050.sub(r'\2', new_prompt)
+                    new_prompt = _RE_HOT_051.sub('', new_prompt)
+                    new_prompt = _RE_HOT_039.sub(' ', new_prompt)
+                    new_prompt = _RE_HOT_003.sub(',', new_prompt)
                     new_prompt = _remove_duplicate_keywords(new_prompt)
                     new_prompt = new_prompt.strip(' ,')
                     pregenerated_prompts[curr_idx] = new_prompt
@@ -1808,11 +1525,11 @@ class ShotsMixin:
                         pattern = r'\b' + re.escape(elem) + r'\b'
                         new_prompt = re.sub(pattern, replacement, dup_prompt, count=1, flags=re.IGNORECASE)
                         if new_prompt != dup_prompt:
-                            new_prompt = re.sub(r'(\w+ized)', lambda m: m.group(0).replace('ized', ''), new_prompt)
-                            new_prompt = re.sub(r'(\w+ized)\s+(\w+)', r'\2', new_prompt)
-                            new_prompt = re.sub(r'\b\w+ized\b', '', new_prompt)
-                            new_prompt = re.sub(r'\s{2,}', ' ', new_prompt)
-                            new_prompt = re.sub(r',\s*,', ',', new_prompt)
+                            new_prompt = _RE_HOT_049.sub(lambda m: m.group(0).replace('ized', ''), new_prompt)
+                            new_prompt = _RE_HOT_050.sub(r'\2', new_prompt)
+                            new_prompt = _RE_HOT_051.sub('', new_prompt)
+                            new_prompt = _RE_HOT_039.sub(' ', new_prompt)
+                            new_prompt = _RE_HOT_003.sub(',', new_prompt)
                             new_prompt = _remove_duplicate_keywords(new_prompt)
                             new_prompt = new_prompt.strip(' ,')
                             pregenerated_prompts[dup_idx] = new_prompt
@@ -1847,8 +1564,8 @@ class ShotsMixin:
                             pattern = r'\b' + re.escape(elem) + r'\b'
                             new_prompt = re.sub(pattern, replacement, new_prompt, count=1, flags=re.IGNORECASE)
                     if new_prompt != curr_prompt:
-                        new_prompt = re.sub(r'\s{2,}', ' ', new_prompt)
-                        new_prompt = re.sub(r',\s*,', ',', new_prompt)
+                        new_prompt = _RE_HOT_039.sub(' ', new_prompt)
+                        new_prompt = _RE_HOT_003.sub(',', new_prompt)
                         new_prompt = _remove_duplicate_keywords(new_prompt)
                         new_prompt = new_prompt.strip(' ,')
                         pregenerated_prompts[curr_idx] = new_prompt
@@ -1882,8 +1599,8 @@ class ShotsMixin:
                                 pattern = r'\b' + re.escape(elem) + r'\b'
                                 new_prompt = re.sub(pattern, replacement, new_prompt, count=1, flags=re.IGNORECASE)
                         if new_prompt != curr_prompt:
-                            new_prompt = re.sub(r'\s{2,}', ' ', new_prompt)
-                            new_prompt = re.sub(r',\s*,', ',', new_prompt)
+                            new_prompt = _RE_HOT_039.sub(' ', new_prompt)
+                            new_prompt = _RE_HOT_003.sub(',', new_prompt)
                             new_prompt = new_prompt.strip(' ,')
                             pregenerated_prompts[curr_sk_idx] = new_prompt
                             self._pregenerated_prompts_for_context[curr_sk_idx] = new_prompt
@@ -1916,8 +1633,8 @@ class ShotsMixin:
                 for cn, en in MILITARY_MAPPING.items():
                     if cn in text:
                         entities.append(en)
-            except ImportError:
-                pass
+            except ImportError as _diag_exc:
+                log_swallowed("shots:ShotsMixin._extract_entities_for_prompt", _diag_exc, "debug")
         
         tech_terms = {
             'ChatGPT': 'ChatGPT', 'AI': 'AI', '人工智能': 'AI artificial intelligence',
@@ -1950,7 +1667,7 @@ class ShotsMixin:
         'Can', 'Its', 'His', 'Her', 'Their', 'Our', 'Your', 'She',
         'Some', 'More', 'Also', 'Very', 'Just', 'Only', 'Than',
         'Then', 'When', 'Where', 'What', 'How', 'Why', 'Who',
-        'Which', 'There', 'Here', 'About', 'Like', 'Into', 'Upon',
+        'Which', 'There', 'Here', 'About', 'Like', 'Upon',
     }
 
     def _detect_hallucinated_names(self, prompt_en, description):
@@ -1964,7 +1681,7 @@ class ShotsMixin:
         for length in range(2, 5):
             for i in range(len(description) - length + 1):
                 substr = description[i:i+length]
-                if not re.match(r'^[\u4e00-\u9fff]+$', substr):
+                if not _RE_HOT_048.match(substr):
                     continue
                 en_trans = self._translate_to_english(substr)
                 if en_trans and en_trans != substr:
@@ -1999,8 +1716,8 @@ class ShotsMixin:
             try:
                 from video_generator.model_profiles import detect_model_type
                 _model_type = detect_model_type(_mn)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._calculate_prompt_quality", _diag_exc, "warning")
         
         prompt_len = len(prompt_en)
         if _model_type in ('flux', 'sd3'):
@@ -2051,11 +1768,11 @@ class ShotsMixin:
             elif len(keywords) >= 3:
                 score += 0.02
         
-        has_chinese = bool(re.search(r'[\u4e00-\u9fff]', prompt_en))
+        has_chinese = bool(_RE_HOT_005.search(prompt_en))
         if not has_chinese:
             score += 0.15
         else:
-            chinese_chars = len(re.findall(r'[\u4e00-\u9fff]', prompt_en))
+            chinese_chars = len(_RE_HOT_005.findall(prompt_en))
             if chinese_chars <= 2:
                 score += 0.06
             elif chinese_chars <= 5:
@@ -2077,8 +1794,8 @@ class ShotsMixin:
                     score += 0.15
                 elif entity_hits == 1:
                     score += 0.08
-            except ImportError:
-                pass
+            except ImportError as _diag_exc:
+                log_swallowed("shots:ShotsMixin._calculate_prompt_quality", _diag_exc, "debug")
         
         if dubbing_text:
             desc_keywords = set(re.findall(r'[\u4e00-\u9fff]{2,}', dubbing_text))
@@ -2414,7 +2131,7 @@ class ShotsMixin:
                 if elem and len(elem) >= 2:
                     dynamic_entities.add(elem)
             if core_theme and len(core_theme) >= 2:
-                for part in re.split(r'[，、,的与和及]', core_theme):
+                for part in _RE_HOT_046.split(core_theme):
                     p = part.strip()
                     if p and len(p) >= 2:
                         dynamic_entities.add(p)
@@ -2513,22 +2230,22 @@ class ShotsMixin:
         optimized_prompt = prompt_en
 
         # 安全网：如果清洗后prompt_en仍含中文，先尝试翻译移除，再使用回退生成
-        if re.search(r'[\u4e00-\u9fff]', optimized_prompt):
-            chinese_matches = re.findall(r'[\u4e00-\u9fff]+', optimized_prompt)
+        if _RE_HOT_005.search(optimized_prompt):
+            chinese_matches = _RE_HOT_002.findall(optimized_prompt)
             for cm in chinese_matches:
                 en_trans = self._translate_to_english(cm)
                 if en_trans:
                     optimized_prompt = optimized_prompt.replace(cm, en_trans)
                 else:
                     optimized_prompt = optimized_prompt.replace(cm, '')
-            optimized_prompt = re.sub(r',\s*,', ',', optimized_prompt)
-            optimized_prompt = re.sub(r'^\s*,|,\s*$', '', optimized_prompt)
-        if re.search(r'[\u4e00-\u9fff]', optimized_prompt):
+            optimized_prompt = _RE_HOT_003.sub(',', optimized_prompt)
+            optimized_prompt = _RE_HOT_004.sub('', optimized_prompt)
+        if _RE_HOT_005.search(optimized_prompt):
             dubbing_text = description_parts.get('dubbing', '')
             if dubbing_text:
                 fallback = self._analyze_and_generate_sd_prompt(dubbing_text, content_type,
                     theme_elements=theme_elements, shot_index=shot_id)
-                if fallback and not re.search(r'[\u4e00-\u9fff]', fallback):
+                if fallback and not _RE_HOT_005.search(fallback):
                     optimized_prompt = fallback
                     prompt_quality = self._calculate_prompt_quality(optimized_prompt, dubbing_text)
 
@@ -2560,7 +2277,7 @@ class ShotsMixin:
                 fallback = self._analyze_and_generate_sd_prompt(dubbing_text, content_type,
                     custom_theme=effective_theme, custom_visual_tone=effective_visual_tone,
                     theme_elements=theme_elements, shot_index=shot_id)
-                if fallback and not re.search(r'[\u4e00-\u9fff]', fallback):
+                if fallback and not _RE_HOT_005.search(fallback):
                     fb_quality = self._calculate_prompt_quality(fallback, dubbing_text)
                     if fb_quality > prompt_quality:
                         optimized_prompt = fallback
@@ -2571,31 +2288,31 @@ class ShotsMixin:
         if hallucinated_names:
             for name in hallucinated_names:
                 optimized_prompt = re.sub(r'\b' + re.escape(name) + r'\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bbetween\s+and\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bof\s+on\b', 'on', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bwith\s+and\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bfrom\s+to\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\band\s*,', ',', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r',\s*\band\s+', ', ', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'(^|[\s,(])-\w{2,}', r'\1', optimized_prompt)
-            optimized_prompt = re.sub(r'\b\w*ousne\b', '', optimized_prompt)
-            optimized_prompt = re.sub(r'\b\w*icne\b', '', optimized_prompt)
-            optimized_prompt = re.sub(r'\b\w*fulne\b', '', optimized_prompt)
-            optimized_prompt = re.sub(r'\b\w*lessne\b', '', optimized_prompt)
-            optimized_prompt = re.sub(r'\bemphas\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\b\w*ominou\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\b\w*debri\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bof\s+and\b', '', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\bof\s+(\w+ing)\b', r'\1', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'\b(?:of|in|at|on|for|to|from|by|with)\s*,', ',', optimized_prompt, flags=re.IGNORECASE)
-            optimized_prompt = re.sub(r'  +', ' ', optimized_prompt)
-            optimized_prompt = re.sub(r'\s+,', ',', optimized_prompt)
-            optimized_prompt = re.sub(r',\s*,', ',', optimized_prompt)
-            optimized_prompt = re.sub(r'^\s*,|,\s*$', '', optimized_prompt)
+            optimized_prompt = _RE_HOT_018.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_019.sub('on', optimized_prompt)
+            optimized_prompt = _RE_HOT_020.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_021.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_022.sub(',', optimized_prompt)
+            optimized_prompt = _RE_HOT_023.sub(', ', optimized_prompt)
+            optimized_prompt = _RE_HOT_024.sub(r'\1', optimized_prompt)
+            optimized_prompt = _RE_HOT_025.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_026.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_027.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_028.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_029.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_030.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_031.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_032.sub('', optimized_prompt)
+            optimized_prompt = _RE_HOT_033.sub(r'\1', optimized_prompt)
+            optimized_prompt = _RE_HOT_034.sub(',', optimized_prompt)
+            optimized_prompt = _RE_HOT_009.sub(' ', optimized_prompt)
+            optimized_prompt = _RE_HOT_010.sub(',', optimized_prompt)
+            optimized_prompt = _RE_HOT_003.sub(',', optimized_prompt)
+            optimized_prompt = _RE_HOT_004.sub('', optimized_prompt)
             prompt_quality = self._calculate_prompt_quality(optimized_prompt, description_parts.get('dubbing', ''))
         
-        optimized_prompt = re.sub(r'\(\s*:\s*[\d.]+\s*\)', '', optimized_prompt)
-        optimized_prompt = re.sub(r'\(\s*\)', '', optimized_prompt)
+        optimized_prompt = _RE_HOT_006.sub('', optimized_prompt)
+        optimized_prompt = _RE_HOT_007.sub('', optimized_prompt)
         def _fix_semi_empty_final(t):
             def _repl(m):
                 kw = m.group(1).strip()
@@ -2603,14 +2320,14 @@ class ShotsMixin:
                 if len(kw) <= 1:
                     return ''
                 return f'({kw}:{wt})'
-            return re.sub(r'\(\s+([a-zA-Z][a-zA-Z\s]*?)\s*:\s*([\d.]+)\s*\)', _repl, t)
+            return _RE_HOT_043.sub(_repl, t)
         optimized_prompt = _fix_semi_empty_final(optimized_prompt)
         optimized_prompt = re.sub(r'[。！？、；：]', ',', optimized_prompt)
-        optimized_prompt = re.sub(r'[，]', ',', optimized_prompt)
-        optimized_prompt = re.sub(r'  +', ' ', optimized_prompt)
-        optimized_prompt = re.sub(r'\s+,', ',', optimized_prompt)
-        optimized_prompt = re.sub(r',\s*,', ',', optimized_prompt)
-        optimized_prompt = re.sub(r'^\s*,|,\s*$', '', optimized_prompt)
+        optimized_prompt = _RE_HOT_008.sub(',', optimized_prompt)
+        optimized_prompt = _RE_HOT_009.sub(' ', optimized_prompt)
+        optimized_prompt = _RE_HOT_010.sub(',', optimized_prompt)
+        optimized_prompt = _RE_HOT_003.sub(',', optimized_prompt)
+        optimized_prompt = _RE_HOT_004.sub('', optimized_prompt)
         optimized_prompt = optimized_prompt.strip()
         
         def _strip_quality_tags_for_compare(p):
@@ -2622,7 +2339,7 @@ class ShotsMixin:
             for q in _q:
                 t = re.sub(r',?\s*\(' + re.escape(q.lower()) + r'(?::[\d.]+)?\)\s*,?', ',', t)
                 t = re.sub(r',?\s*' + re.escape(q.lower()) + r'\s*,?', ',', t)
-            t = re.sub(r',\s*,+', ',', t).strip(', ')
+            t = _RE_HOT_036.sub(',', t).strip(', ')
             return t
         
         if hasattr(self, '_recent_scene_keywords'):
@@ -2726,23 +2443,23 @@ class ShotsMixin:
         if lines:
             first_line = lines[0]
             if '：' in first_line or ':' in first_line:
-                result['dubbing'] = re.sub(r'.*?[:：]\s*', '', first_line)
+                result['dubbing'] = _RE_HOT_047.sub('', first_line)
             else:
                 result['dubbing'] = first_line
         
         for line in lines:
             if any(keyword in line for keyword in ['画面构思', '镜头', '展示', '场景', '画面']):
-                result['visual_concept'] = re.sub(r'.*?[:：]\s*', '', line)
+                result['visual_concept'] = _RE_HOT_047.sub('', line)
                 break
         
         for line in lines:
             if any(keyword in line for keyword in ['视觉元素', '元素', '物体', '主体']):
-                result['visual_elements'] = re.sub(r'.*?[:：]\s*', '', line)
+                result['visual_elements'] = _RE_HOT_047.sub('', line)
                 break
         
         for line in lines:
             if any(keyword in line for keyword in ['风格', '纪实', '摄影', '色调']):
-                result['style'] = re.sub(r'.*?[:：]\s*', '', line)
+                result['style'] = _RE_HOT_047.sub('', line)
                 break
         
         if not skip_llm_inference:
@@ -2837,13 +2554,8 @@ class ShotsMixin:
             self.log("⚠️ ARV优化模块不可用，切换到SD提示词")
             return self._generate_sd_prompt(description_parts, content_type, shot_id)
 
-        dubbing = description_parts.get('dubbing', '')
-        core_theme = description_parts.get('custom_theme', '')
-        visual_tone = description_parts.get('custom_visual_tone', '')
-        theme_elements = description_parts.get('theme_elements', [])
-
         try:
-            self.log(f"🎨 使用ARV绝对写实风格生成提示词")
+            self.log("🎨 使用ARV绝对写实风格生成提示词")
             return self._generate_arv_format_prompt(description_parts, content_type, shot_id)
 
         except Exception as e:
@@ -2871,7 +2583,28 @@ class ShotsMixin:
             )
         except Exception as e:
             self._log_exception("⚠️ ARV格式生成失败", e)
-            return self._generate_sd_prompt(description_parts, content_type, shot_id)
+            # 直接使用本地 ARV 模板兜底，避免再次进入 LLM 失败回退链造成递归
+            if ARV_PROMPTS_AVAILABLE:
+                try:
+                    _mt = "sd15"
+                    if hasattr(self, 'model_var'):
+                        _mn = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
+                        from video_generator.model_profiles import detect_model_type
+                        _mt = detect_model_type(_mn)
+                    _user_styles = self.get_selected_styles() if hasattr(self, 'get_selected_styles') else []
+                    return ARVPromptTemplates.generate_prompt(
+                        dubbing, content_type, core_theme, visual_tone,
+                        model_type=_mt, user_styles=_user_styles,
+                        shot_index=shot_id if isinstance(shot_id, int) else -1
+                    )
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin._generate_arv_format_prompt", _diag_exc, "warning")
+            return self._analyze_and_generate_sd_prompt(
+                dubbing, content_type,
+                custom_theme=core_theme, custom_visual_tone=visual_tone,
+                theme_elements=theme_elements,
+                shot_index=shot_id if isinstance(shot_id, int) else -1
+            )
 
 
     def _generate_sd_prompt(self, description_parts, content_type, shot_id):
@@ -2891,8 +2624,8 @@ class ShotsMixin:
                     try:
                         from video_generator.model_profiles import detect_model_type
                         _mt = detect_model_type(_mn)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin._generate_sd_prompt", _diag_exc, "warning")
                 _user_styles = self.get_selected_styles() if hasattr(self, 'get_selected_styles') else []
                 return ARVPromptTemplates.generate_prompt(dubbing, content_type, core_theme, visual_tone, model_type=_mt, user_styles=_user_styles, shot_index=shot_id if isinstance(shot_id, int) else -1)
             return self._analyze_and_generate_sd_prompt(dubbing, content_type,
@@ -2929,7 +2662,7 @@ class ShotsMixin:
         
         text = str(raw_output).strip()
 
-        text = re.sub(r'<unused\d+>', '', text)
+        text = _RE_HOT_011.sub('', text)
         text = re.sub(r'[\u0900-\u097F\u0980-\u09FF\u0A00-\u0A7F\u0A80-\u0AFF\u0B00-\u0B7F\u0B80-\u0BFF\u0C00-\u0C7F\u0C80-\u0CFF\u0D00-\u0D7F\u0E00-\u0E7F\u0E80-\u0EFF\u1000-\u109F\u10A0-\u10FF\u1100-\u11FF\u3040-\u309F\u30A0-\u30FF\uAC00-\uD7AF]', '', text)
         text = re.sub(r'[\U0001F300-\U0001F9FF\U00002600-\U000027BF\U0000FE00-\U0000FE0F\U0001FA00-\U0001FA6F\U0001FA70-\U0001FAFF]', '', text)
         text = re.sub(r'[\u2300-\u23FF\u27C0-\u27EF\u2980-\u29FF]', '', text)
@@ -2948,7 +2681,7 @@ class ShotsMixin:
                         continue
                     score = 0
                     score += len(p)
-                    sd_weight_count = len(re.findall(r'\([^)]*:\s*1\.\d+\)', p))
+                    sd_weight_count = len(_RE_HOT_053.findall(p))
                     score += sd_weight_count * 50
                     comma_keywords = [k.strip() for k in p.split(',') if len(k.strip()) > 2]
                     score += len(comma_keywords) * 5
@@ -3004,17 +2737,17 @@ class ShotsMixin:
                     if after_match and len(after_match) > 10:
                         text = after_match
                 else:
-                    pipe_match = re.search(r'\]\s*\|\s*', text)
+                    pipe_match = _RE_HOT_035.search(text)
                     if pipe_match:
                         after_pipe = text[pipe_match.end():].strip()
                         if after_pipe and len(after_pipe) > 10:
                             text = after_pipe
             
-            if '|' in text and not re.search(r'\]\s*\|\s*', text):
+            if '|' in text and not _RE_HOT_035.search(text):
                 pipe_positions = [m.start() for m in re.finditer(r'\|', text)]
                 for pipe_pos in pipe_positions:
                     after_pipe = text[pipe_pos + 1:].strip()
-                    has_sd_weight = bool(re.search(r'\([^)]*:\s*1\.\d+\)', after_pipe))
+                    has_sd_weight = bool(_RE_HOT_053.search(after_pipe))
                     has_comma_keywords = len([p for p in after_pipe.split(',') if len(p.strip()) > 2]) >= 3
                     if (has_sd_weight or has_comma_keywords) and len(after_pipe) > 10:
                         text = after_pipe
@@ -3163,9 +2896,9 @@ class ShotsMixin:
 
         # 修复SD语法错误
         # 修复多余句号: "medium shot,." → "medium shot"
-        text = re.sub(r',\s*\.\s*', ', ', text)
+        text = _RE_HOT_012.sub(', ', text)
         # 修复连续句号: "photography." → 移除句号
-        text = re.sub(r'\.\s*(?=,|$)', '', text)
+        text = _RE_HOT_013.sub('', text)
         # 修复缺少括号的权重语法: "Cilia Flores:1.2" → "(Cilia Flores:1.2)"
         text = re.sub(r'(?<!\()\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)\s*:\s*(1\.[\d]+)\b(?!\))', r'(\1:\2)', text)
         # 修复无效SD语法: "opposition figures (3):" → 移除
@@ -3220,9 +2953,9 @@ class ShotsMixin:
             # 移除所有中文字符及紧邻的中文标点
             text = re.sub(r'[\u4e00-\u9fff]+[\u3000-\u303f\uff00-\uffef]?', '', text)
             # 清理因移除中文产生的多余逗号和空格
-            text = re.sub(r'\s*,\s*,\s*', ', ', text)
-            text = re.sub(r'^\s*,\s*', '', text)
-            text = re.sub(r'\s*,\s*$', '', text)
+            text = _RE_HOT_044.sub(', ', text)
+            text = _RE_HOT_037.sub('', text)
+            text = _RE_HOT_038.sub('', text)
             text = text.strip()
         text = re.sub(r'\s*[-–—]\s*$', '', text)
         text = re.sub(r'^\s*[-–—]\s*', '', text)
@@ -3253,8 +2986,8 @@ class ShotsMixin:
         # 清理多余的空白和换行
         text = re.sub(r'\n+', ' ', text)
         text = re.sub(r'\s+', ' ', text)
-        text = re.sub(r'^[，,。、：:；;\\s]+', '', text)
-        text = re.sub(r'[，,。、：:；;\\s]+$', '', text)
+        text = _RE_HOT_014.sub('', text)
+        text = _RE_HOT_015.sub('', text)
         
         # 主动过滤中文字符（提示词应为纯英文）
         # 先检测是否为中文提示词模式（如果超过50%是中文则保留）
@@ -3263,9 +2996,9 @@ class ShotsMixin:
         if total_chars > 0 and chinese_chars / total_chars < 0.5:
             # 英文提示词模式：移除残留的中文字符及紧邻的中文标点
             text = re.sub(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]+', '', text)
-            text = re.sub(r'\s*,\s*,\s*', ', ', text)
-            text = re.sub(r'^[，,。、：:；;\\s]+', '', text)
-            text = re.sub(r'[，,。、：:；;\\s]+$', '', text)
+            text = _RE_HOT_044.sub(', ', text)
+            text = _RE_HOT_014.sub('', text)
+            text = _RE_HOT_015.sub('', text)
         
         # 处理重复词语（如 "warning – severe – critical – warning – dark – warning..."）
         # 如果同一个词重复出现超过3次，可能是模型输出异常
@@ -3294,7 +3027,7 @@ class ShotsMixin:
         for w in meaningless_words:
             text = re.sub(r',?\s*\(' + re.escape(w) + r'(?::[\d.]+)?\)\s*,?', ',', text, flags=re.IGNORECASE)
             text = re.sub(r',?\s*\b' + re.escape(w) + r'\b\s*,?', ',', text, flags=re.IGNORECASE)
-        text = re.sub(r',\s*,+', ',', text).strip(', ')
+        text = _RE_HOT_036.sub(',', text).strip(', ')
 
         # 修复非法权重值: (keyword:1𒁩) → (keyword:1.3), (keyword:1 dwRes) → (keyword:1.3)
         # SD权重语法中冒号后必须是 1.X 格式的数字，否则替换为默认1.3
@@ -3383,17 +3116,17 @@ class ShotsMixin:
                 else:
                     result.append(t[i])
                 i += 1
-            while paren_stack:
-                idx = paren_stack.pop()
-                result.insert(idx + 1, ')') if idx + 1 <= len(result) else result.append(')')
+            # 未闭合的左括号统一在文本末尾补齐，避免插入到 '(' 后面生成 "()text"
+            if paren_stack:
+                result.extend([')'] * len(paren_stack))
             return ''.join(result)
         
         text = _fix_unbalanced_parens(text)
         
         # Remove empty parentheses: () or ( :1.2) or (,)
-        text = re.sub(r'\(\s*\)', '', text)
-        text = re.sub(r'\(\s*:\s*[\d.]+\s*\)', '', text)
-        text = re.sub(r'\(\s*,\s*\)', '', text)
+        text = _RE_HOT_007.sub('', text)
+        text = _RE_HOT_006.sub('', text)
+        text = _RE_HOT_016.sub('', text)
         text = re.sub(r'\(\s*:\s*1\.\d+\)', '', text)
         # Fix semi-empty weights: "( diplomat:1.3)" → "(diplomat:1.3)"
         # Remove leading spaces inside weight parens, then drop if keyword too short
@@ -3404,7 +3137,7 @@ class ShotsMixin:
                 if len(kw) <= 1:
                     return ''
                 return f'({kw}:{wt})'
-            return re.sub(r'\(\s+([a-zA-Z][a-zA-Z\s]*?)\s*:\s*([\d.]+)\s*\)', _replacer, t)
+            return _RE_HOT_043.sub(_replacer, t)
         text = _fix_semi_empty_weights(text)
         
         # Clean LLM leak phrases within prompt text
@@ -3416,35 +3149,35 @@ class ShotsMixin:
         text = re.sub(r'[、；：。！？]', ',', text)
         text = re.sub(r'[（]', '(', text)
         text = re.sub(r'[）]', ')', text)
-        text = re.sub(r'[，]', ',', text)
+        text = _RE_HOT_008.sub(',', text)
         
-        text = re.sub(r",?\s*'s\s+", ', ', text)
+        text = _RE_HOT_017.sub(', ', text)
         text = re.sub(r"\b's\b", '', text)
         
-        text = re.sub(r'\bbetween\s+and\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\bof\s+on\b', 'on', text, flags=re.IGNORECASE)
-        text = re.sub(r'\bwith\s+and\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\bfrom\s+to\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\band\s*,', ',', text, flags=re.IGNORECASE)
-        text = re.sub(r',\s*\band\s+', ', ', text, flags=re.IGNORECASE)
-        text = re.sub(r'(^|[\s,(])-\w{2,}', r'\1', text)
-        text = re.sub(r'\b\w*ousne\b', '', text)
-        text = re.sub(r'\b\w*icne\b', '', text)
-        text = re.sub(r'\b\w*fulne\b', '', text)
-        text = re.sub(r'\b\w*lessne\b', '', text)
-        text = re.sub(r'\bemphas\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\b\w*ominou\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\b\w*debri\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\bof\s+and\b', '', text, flags=re.IGNORECASE)
-        text = re.sub(r'\bof\s+(\w+ing)\b', r'\1', text, flags=re.IGNORECASE)
-        text = re.sub(r'\b(?:of|in|at|on|for|to|from|by|with)\s*,', ',', text, flags=re.IGNORECASE)
+        text = _RE_HOT_018.sub('', text)
+        text = _RE_HOT_019.sub('on', text)
+        text = _RE_HOT_020.sub('', text)
+        text = _RE_HOT_021.sub('', text)
+        text = _RE_HOT_022.sub(',', text)
+        text = _RE_HOT_023.sub(', ', text)
+        text = _RE_HOT_024.sub(r'\1', text)
+        text = _RE_HOT_025.sub('', text)
+        text = _RE_HOT_026.sub('', text)
+        text = _RE_HOT_027.sub('', text)
+        text = _RE_HOT_028.sub('', text)
+        text = _RE_HOT_029.sub('', text)
+        text = _RE_HOT_030.sub('', text)
+        text = _RE_HOT_031.sub('', text)
+        text = _RE_HOT_032.sub('', text)
+        text = _RE_HOT_033.sub(r'\1', text)
+        text = _RE_HOT_034.sub(',', text)
         
         # Clean double spaces (LLM output with deleted/missing words)
-        text = re.sub(r'  +', ' ', text)
+        text = _RE_HOT_009.sub(' ', text)
         # Clean orphaned commas after word deletion: "word , word" → "word, word"
-        text = re.sub(r'\s+,', ',', text)
-        text = re.sub(r',\s*,', ',', text)
-        text = re.sub(r'^\s*,|,\s*$', '', text)
+        text = _RE_HOT_010.sub(',', text)
+        text = _RE_HOT_003.sub(',', text)
+        text = _RE_HOT_004.sub('', text)
         
         if len(text.strip()) < 10:
             fallback = self._generate_fallback_prompt(raw_output)
@@ -3497,7 +3230,7 @@ class ShotsMixin:
             elif len(parts) == 2:
                 understanding = parts[0].strip()
         if not understanding:
-            pipe_match = re.search(r'\]\s*\|\s*', text)
+            pipe_match = _RE_HOT_035.search(text)
             if pipe_match:
                 before_pipe = text[:pipe_match.start()].strip()
                 label_match = re.search(r'\[(?:Understanding|understanding)\]\s*:\s*(.+)', before_pipe, re.DOTALL)
@@ -3511,7 +3244,7 @@ class ShotsMixin:
                     understanding = before_pipe[1:-1].strip()
         if understanding:
             understanding = re.sub(r'^(Understanding|understanding)\s*:\s*', '', understanding, flags=re.IGNORECASE).strip()
-            understanding = re.sub(r'\[|\]', '', understanding).strip()
+            understanding = _RE_HOT_052.sub('', understanding).strip()
         return understanding[:200] if understanding else ""
 
     def _extract_chinese_skeleton(self, raw_output):
@@ -3527,7 +3260,7 @@ class ShotsMixin:
             if len(parts) >= 3:
                 skeleton = parts[0].strip()
                 skeleton = re.sub(r'^\[\d+\]\s*', '', skeleton).strip()
-                skeleton = re.sub(r'\[|\]', '', skeleton).strip()
+                skeleton = _RE_HOT_052.sub('', skeleton).strip()
                 return skeleton[:150] if skeleton else ""
         return ""
 
@@ -3536,12 +3269,12 @@ class ShotsMixin:
         if not raw_output:
             return ""
         text = str(raw_output).strip()
-        pipe_match = re.search(r'\]\s*\|\s*', text)
+        pipe_match = _RE_HOT_035.search(text)
         if pipe_match:
             after_pipe = text[pipe_match.end():].strip()
         else:
             after_pipe = text
-        after_pipe = re.sub(r'<unused\d+>', '', after_pipe)
+        after_pipe = _RE_HOT_011.sub('', after_pipe)
         after_pipe = re.sub(r'[\U0001F300-\U0001F9FF\U00002600-\U000027BF]', '', after_pipe)
         after_pipe = re.sub(r'^[^,()]*?\.\s*', '', after_pipe)
         sd_keywords = re.findall(r'\([^)]+(?::\s*1\.\d+)\)', after_pipe)
@@ -3582,12 +3315,12 @@ class ShotsMixin:
             prefix = re.sub(r',?\s*\(?\s*RAW photo\s*\)?\s*,?', ',', prefix, flags=re.IGNORECASE)
             prefix = re.sub(r',?\s*\(?\s*raw photo\s*\)?\s*,?', ',', prefix, flags=re.IGNORECASE)
             prefix = re.sub(r',?\s*\(?\s*photorealistic(?::[\d.]+)?\)?\s*,?', ',', prefix, flags=re.IGNORECASE)
-            prefix = re.sub(r',?\s*\(?\s*documentary style\s*\)?\s*,?', ',', prefix, flags=re.IGNORECASE)
+            prefix = _RE_HOT_045.sub(',', prefix)
             suffix = re.sub(r',?\s*\(?\s*film grain(?::[\d.]+)?\)?\s*,?', ',', suffix, flags=re.IGNORECASE)
             suffix = re.sub(r',?\s*\(?\s*film grain texture\s*\)?\s*,?', ',', suffix, flags=re.IGNORECASE)
-            suffix = re.sub(r',?\s*\(?\s*documentary style\s*\)?\s*,?', ',', suffix, flags=re.IGNORECASE)
-            prefix = re.sub(r',\s*,+', ',', prefix).strip(', ')
-            suffix = re.sub(r',\s*,+', ',', suffix).strip(', ')
+            suffix = _RE_HOT_045.sub(',', suffix)
+            prefix = _RE_HOT_036.sub(',', prefix).strip(', ')
+            suffix = _RE_HOT_036.sub(',', suffix).strip(', ')
 
         scene_lower = scene_description.lower()
         if model_type == "sd15":
@@ -3624,11 +3357,11 @@ class ShotsMixin:
             cleaned = re.sub(r',?\s*' + re.escape(tag) + r'\s*,?', ',', cleaned, flags=re.IGNORECASE)
 
         cleaned = re.sub(r'\(\s*,\s*:\s*[\d.]+\s*\)', '', cleaned)
-        cleaned = re.sub(r'\(\s*:\s*[\d.]+\s*\)', '', cleaned)
-        cleaned = re.sub(r'\(\s*,\s*\)', '', cleaned)
-        cleaned = re.sub(r'\(\s*\)', '', cleaned)
+        cleaned = _RE_HOT_006.sub('', cleaned)
+        cleaned = _RE_HOT_016.sub('', cleaned)
+        cleaned = _RE_HOT_007.sub('', cleaned)
 
-        cleaned = re.sub(r',\s*,+', ',', cleaned).strip(', ')
+        cleaned = _RE_HOT_036.sub(',', cleaned).strip(', ')
 
         if model_type in ('flux', 'sd3'):
             if len(cleaned) > 400:
@@ -3677,26 +3410,26 @@ class ShotsMixin:
 
         text = prompt
 
-        text = re.sub(r',\s*\.\s*', ', ', text)
-        text = re.sub(r'\.\s*(?=,|$)', '', text)
-        text = re.sub(r',\s*,+', ',', text)
-        text = re.sub(r'^\s*,\s*', '', text)
-        text = re.sub(r'\s*,\s*$', '', text)
+        text = _RE_HOT_012.sub(', ', text)
+        text = _RE_HOT_013.sub('', text)
+        text = _RE_HOT_036.sub(',', text)
+        text = _RE_HOT_037.sub('', text)
+        text = _RE_HOT_038.sub('', text)
 
         text = re.sub(r'(?<!\()\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\s*:\s*(1\.[\d]+)\b(?!\))', r'(\1:\2)', text)
 
-        text = re.sub(r'\(\s*\)', '', text)
-        text = re.sub(r'\(\s*,\s*\)', '', text)
-        text = re.sub(r'\(\s*:\s*[\d.]+\s*\)', '', text)
+        text = _RE_HOT_007.sub('', text)
+        text = _RE_HOT_016.sub('', text)
+        text = _RE_HOT_006.sub('', text)
 
-        text = re.sub(r'\s{2,}', ' ', text)
+        text = _RE_HOT_039.sub(' ', text)
 
         text = re.sub(r'\b(\w+)\s+\1\b', r'\1', text, flags=re.IGNORECASE)
 
         if model_type == 'flux':
-            text = re.sub(r'\([^)]*:[\d.]+\)', lambda m: m.group(0).split(':')[0].strip('()'), text)
-            text = re.sub(r'\[([^]]*):[\d.]+\]', r'\1', text)
-            text = re.sub(r'\(\(([^)]+)\)\)', r'\1', text)
+            text = _RE_HOT_040.sub(lambda m: m.group(0).split(':')[0].strip('()'), text)
+            text = _RE_HOT_041.sub(r'\1', text)
+            text = _RE_HOT_042.sub(r'\1', text)
             _flux_generic = {'person', 'thing', 'object', 'item', 'stuff', 'someone', 'something'}
             flux_kws = [k.strip() for k in text.split(',')]
             flux_kws = [k for k in flux_kws if k.lower().strip() not in _flux_generic and len(k.strip()) > 1]
@@ -3740,24 +3473,15 @@ class ShotsMixin:
     def _fallback_generate_prompt(self, dubbing, content_type, prompt_type="SD提示词", core_theme="", visual_tone="", theme_elements=None):
         if theme_elements is None:
             theme_elements = []
-        fallback_parts = {
-            'dubbing': dubbing,
-            'content_type': content_type,
-            'custom_theme': core_theme,
-            'custom_visual_tone': visual_tone,
-            'theme_elements': theme_elements,
-        }
-        if prompt_type == "ARV写实提示词" and ARV_OPTIMIZATION_AVAILABLE:
-            return self._generate_arv_format_prompt(fallback_parts, content_type, 0)
-        elif prompt_type == "SD提示词" and ARV_PROMPTS_AVAILABLE:
+        if prompt_type in ("ARV写实提示词", "SD提示词") and ARV_PROMPTS_AVAILABLE:
             _mt = "sd15"
             if hasattr(self, 'model_var'):
                 _mn = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
                 try:
                     from video_generator.model_profiles import detect_model_type
                     _mt = detect_model_type(_mn)
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin._fallback_generate_prompt", _diag_exc, "warning")
             _user_styles = self.get_selected_styles() if hasattr(self, 'get_selected_styles') else []
             return ARVPromptTemplates.generate_prompt(dubbing, content_type, core_theme, visual_tone, model_type=_mt, user_styles=_user_styles, shot_index=-1)
         else:
@@ -3765,6 +3489,28 @@ class ShotsMixin:
                 custom_theme=core_theme, custom_visual_tone=visual_tone,
                 theme_elements=theme_elements, shot_index=-1)
 
+
+    def _get_arv_style_instruction(self, sd_model_name=""):
+        """构建 ARV 写实风格附加指令（单条与批量提示词共用）"""
+        arv_instruction = (
+            "\n\n【ARV REALISTIC STYLE OVERRIDE】"
+            "\nThis prompt MUST produce a photorealistic, documentary-style image."
+            "\n- ALWAYS include: RAW photo, photorealistic, DSLR quality"
+            "\n- ALWAYS use: documentary photography, film grain, natural lighting"
+            "\n- NEVER produce: cartoon, anime, painting, illustration, 3D render"
+            "\n- Emphasize: real textures, authentic atmosphere, unposed candid moments"
+        )
+        try:
+            from video_generator.model_profiles import detect_model_type, MODEL_TYPE_FLUX, MODEL_TYPE_SD3
+            _arv_model_type = detect_model_type(sd_model_name)
+            if _arv_model_type in (MODEL_TYPE_FLUX, MODEL_TYPE_SD3):
+                arv_instruction += (
+                    "\n- OUTPUT FORMAT: Write natural language scene descriptions, NOT comma-separated keywords"
+                    "\n- Describe the scene as if writing a photo caption: who, what, where, lighting, mood"
+                )
+        except Exception as _diag_exc:
+            log_swallowed("shots:ShotsMixin._get_arv_style_instruction", _diag_exc, "warning")
+        return arv_instruction
 
     def _generate_prompt_with_llm(self, dubbing, content_type, prompt_type="SD提示词", core_theme="", visual_tone="", theme_elements=None, visual_style="", original_dubbing="", full_text="", shot_index=-1):
         """使用大模型生成提示词 - 只给规则不给案例，让大模型自主创作"""
@@ -3836,8 +3582,8 @@ class ShotsMixin:
                     if hasattr(self, '_pregenerated_understandings_for_context'):
                         prev_understandings = [self._pregenerated_understandings_for_context[j] for j in range(max(0, idx-3), idx) if j in self._pregenerated_understandings_for_context and self._pregenerated_understandings_for_context[j]]
                         if prev_understandings:
-                            context_hint += f"PREVIOUS SCENES (do NOT repeat similar scenes):\n"
-                            for i, u in enumerate(prev_understandings[-3:]):
+                            context_hint += "PREVIOUS SCENES (do NOT repeat similar scenes):\n"
+                            for u in prev_understandings[-3:]:
                                 context_hint += f"  - {u}\n"
                     
                     total_shots = len(shot_texts)
@@ -3855,8 +3601,8 @@ class ShotsMixin:
                             context_hint += "Position: CLIMAX (third quarter) - Heighten visual intensity. Use dramatic lighting, tight close-ups, or symbolic imagery.\n"
                         else:
                             context_hint += "Position: RESOLUTION (final quarter) - Show consequences, outcomes, or reflection. Prefer medium/wide shots with emotional weight.\n"
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._generate_prompt_with_llm", _diag_exc, "debug")
         
         entity_hint = self._extract_entities_for_prompt(dubbing)
         if entity_hint:
@@ -3869,11 +3615,11 @@ class ShotsMixin:
                 if idx >= 0:
                     prev_skeletons = [self._chinese_semantic_skeletons[j] for j in range(max(0, idx-2), idx) if j in self._chinese_semantic_skeletons and self._chinese_semantic_skeletons[j]]
                     if prev_skeletons:
-                        context_hint += f"前序语义骨架 (确保语义递进，不重复):\n"
+                        context_hint += "前序语义骨架 (确保语义递进，不重复):\n"
                         for sk in prev_skeletons[-2:]:
                             context_hint += f"  - {sk}\n"
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._generate_prompt_with_llm", _diag_exc, "warning")
         
         template_params["context_hint"] = context_hint
         
@@ -3886,25 +3632,7 @@ class ShotsMixin:
         template = PromptTemplates.get_template(template_key, **template_params)
         
         if prompt_type == "ARV写实提示词":
-            arv_instruction = (
-                "\n\n【ARV REALISTIC STYLE OVERRIDE】"
-                "\nThis prompt MUST produce a photorealistic, documentary-style image."
-                "\n- ALWAYS include: RAW photo, photorealistic, DSLR quality"
-                "\n- ALWAYS use: documentary photography, film grain, natural lighting"
-                "\n- NEVER produce: cartoon, anime, painting, illustration, 3D render"
-                "\n- Emphasize: real textures, authentic atmosphere, unposed candid moments"
-            )
-            try:
-                from video_generator.model_profiles import detect_model_type, MODEL_TYPE_FLUX, MODEL_TYPE_SD3
-                _arv_model_type = detect_model_type(sd_model_name)
-                if _arv_model_type in (MODEL_TYPE_FLUX, MODEL_TYPE_SD3):
-                    arv_instruction += (
-                        "\n- OUTPUT FORMAT: Write natural language scene descriptions, NOT comma-separated keywords"
-                        "\n- Describe the scene as if writing a photo caption: who, what, where, lighting, mood"
-                    )
-            except Exception:
-                pass
-            template["system"] += arv_instruction
+            template["system"] += self._get_arv_style_instruction(sd_model_name)
         
         try:
             _prompt_hb_stop = threading.Event()
@@ -3956,8 +3684,8 @@ class ShotsMixin:
             
             raise Exception(f"大模型 {model} 返回为空 (配音: {dubbing[:30]}...)")
         except Exception as e:
-            self._log_exception(f"⚠️ 大模型调用失败，回退到内置逻辑生成基础提示词", e)
-            self.log(f"   💡 提示: 回退生成的提示词质量较低，建议检查Ollama服务状态")
+            self._log_exception("⚠️ 大模型调用失败，回退到内置逻辑生成基础提示词", e)
+            self.log("   💡 提示: 回退生成的提示词质量较低，建议检查Ollama服务状态")
             return self._fallback_generate_prompt(dubbing, content_type, prompt_type, core_theme, visual_tone, theme_elements)
 
     def _generate_prompts_batch(self, batch_items, theme_info, user_prompt_type,
@@ -3977,7 +3705,7 @@ class ShotsMixin:
             return {}
 
         if not is_llm_available():
-            self.log(f"   ⚠️ 大模型不可用，尝试重启Ollama服务...")
+            self.log("   ⚠️ 大模型不可用，尝试重启Ollama服务...")
             try:
                 from video_generator.ollama_client import restart_ollama_service
                 if restart_ollama_service(log_callback=self.log):
@@ -4009,16 +3737,10 @@ class ShotsMixin:
             "sd_model_name": "",
         }
 
-        if user_prompt_type == "ARV写实提示词":
-            sd_model_name = ""
-            if hasattr(self, 'model_var'):
-                sd_model_name = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
-            template_key = PromptTemplates.get_template_key_for_model(sd_model_name)
-        else:
-            sd_model_name = ""
-            if hasattr(self, 'model_var'):
-                sd_model_name = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
-            template_key = PromptTemplates.get_template_key_for_model(sd_model_name)
+        sd_model_name = ""
+        if hasattr(self, 'model_var'):
+            sd_model_name = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
+        template_key = PromptTemplates.get_template_key_for_model(sd_model_name)
         template_params["sd_model_name"] = sd_model_name
 
         dubbings = []
@@ -4064,8 +3786,8 @@ class ShotsMixin:
                             context_hint += "Position: OPENING\n"
                         elif idx == total_shots - 1:
                             context_hint += "Position: CLOSING\n"
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin._generate_prompts_batch", _diag_exc, "debug")
 
             entity_hint = self._extract_entities_for_prompt(dubbing)
             if entity_hint:
@@ -4078,16 +3800,17 @@ class ShotsMixin:
                     if idx >= 0:
                         prev_skeletons = [self._chinese_semantic_skeletons[j] for j in range(max(0, idx-2), idx) if j in self._chinese_semantic_skeletons and self._chinese_semantic_skeletons[j]]
                         if prev_skeletons:
-                            context_hint += f"前序语义骨架 (确保语义递进，不重复):\n"
+                            context_hint += "前序语义骨架 (确保语义递进，不重复):\n"
                             for sk in prev_skeletons[-2:]:
                                 context_hint += f"  - {sk}\n"
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin._generate_prompts_batch", _diag_exc, "warning")
 
             shot_visual_tone = effective_visual_tone
             if hasattr(self, '_diversify_visual_tone') and shot_visual_tone and dubbing:
                 _total_shots = getattr(self, '_total_shot_count', 0)
-                _shot_idx = getattr(self, '_current_shot_index', -1)
+                self._current_shot_index = original_idx
+                _shot_idx = self._current_shot_index
                 diversified = self._diversify_visual_tone(dubbing, shot_visual_tone, shot_index=_shot_idx, total_shots=_total_shots)
                 if diversified != shot_visual_tone:
                     shot_visual_tone = diversified
@@ -4102,6 +3825,9 @@ class ShotsMixin:
             })
 
         batch_template = PromptTemplates.get_batch_template(template_key, dubbings, **template_params)
+        if user_prompt_type == "ARV写实提示词":
+            # 批量模式同样需要 ARV 风格指令，否则输出与普通 SD 提示词无区别
+            batch_template["system"] += self._get_arv_style_instruction(sd_model_name)
 
         batch_size = len(batch_items)
         num_predict = min(512 * batch_size, 4096)
@@ -4143,37 +3869,45 @@ class ShotsMixin:
 
             results = {}
             raw_output = result_text.strip()
-            lines = raw_output.split('\n')
+            idx_keys = [idx for idx, _ in batch_items]
 
-            for line in lines:
-                line = line.strip()
-                if not line:
+            # 不再按行切割：兼容模型把多个 [N] 输出在同一行或单条内容跨行的情况
+            entries = []
+            for m in re.finditer(r'(?:^|[\r\n])\s*\[(\d+)\]\s*', raw_output):
+                entries.append((int(m.group(1)), m.start(), m.end()))
+            if not entries:
+                for m in re.finditer(r'(?:^|[\r\n])\s*(\d+)[.\)]\s*', raw_output):
+                    entries.append((int(m.group(1)), m.start(), m.end()))
+            if not entries:
+                for m in re.finditer(r'\[(\d+)\]\s*', raw_output):
+                    entries.append((int(m.group(1)), m.start(), m.end()))
+
+            for pos_i, (shot_num, _start, content_start) in enumerate(entries):
+                end = entries[pos_i + 1][1] if pos_i + 1 < len(entries) else len(raw_output)
+                content = raw_output[content_start:end].strip()
+                if not content:
                     continue
-                match = re.match(r'\[(\d+)\]\s*(.+)', line)
-                if not match:
-                    match = re.match(r'(\d+)[.\)]\s*(.+)', line)
-                if match:
-                    shot_num = int(match.group(1))
-                    content = match.group(2).strip()
-                    original_idx = shot_num - 1
-                    idx_keys = [idx for idx, _ in batch_items]
-                    if original_idx in idx_keys:
-                        _batch_sd_model_name = ""
-                        if hasattr(self, 'model_var'):
-                            _batch_sd_model_name = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
-                        from video_generator.model_profiles import detect_model_type as _bdt
-                        _batch_model_type = _bdt(_batch_sd_model_name)
-                        cleaned = self._clean_prompt_output(content, model_type=_batch_model_type)
-                        if cleaned:
-                            results[original_idx] = cleaned
-                            understanding = self._extract_understanding(content)
-                            if understanding and hasattr(self, '_pregenerated_understandings_for_context'):
-                                self._pregenerated_understandings_for_context[original_idx] = understanding
-                            chinese_skeleton = self._extract_chinese_skeleton(content)
-                            if chinese_skeleton and hasattr(self, '_chinese_semantic_skeletons'):
-                                self._chinese_semantic_skeletons[original_idx] = chinese_skeleton
-                            if hasattr(self, '_pregenerated_prompts_for_context'):
-                                self._pregenerated_prompts_for_context[original_idx] = cleaned
+                original_idx = shot_num - 1
+                if original_idx not in idx_keys and 1 <= shot_num <= len(batch_items):
+                    # 模型按批内顺序 1..N 编号时，映射回批内真实分镜索引
+                    original_idx = batch_items[shot_num - 1][0]
+                if original_idx in idx_keys:
+                    _batch_sd_model_name = ""
+                    if hasattr(self, 'model_var'):
+                        _batch_sd_model_name = self.model_var.get() if hasattr(self.model_var, 'get') else str(self.model_var)
+                    from video_generator.model_profiles import detect_model_type as _bdt
+                    _batch_model_type = _bdt(_batch_sd_model_name)
+                    cleaned = self._clean_prompt_output(content, model_type=_batch_model_type)
+                    if cleaned:
+                        results[original_idx] = cleaned
+                        understanding = self._extract_understanding(content)
+                        if understanding and hasattr(self, '_pregenerated_understandings_for_context'):
+                            self._pregenerated_understandings_for_context[original_idx] = understanding
+                        chinese_skeleton = self._extract_chinese_skeleton(content)
+                        if chinese_skeleton and hasattr(self, '_chinese_semantic_skeletons'):
+                            self._chinese_semantic_skeletons[original_idx] = chinese_skeleton
+                        if hasattr(self, '_pregenerated_prompts_for_context'):
+                            self._pregenerated_prompts_for_context[original_idx] = cleaned
 
             for original_idx, _ in batch_items:
                 if original_idx not in results:
@@ -4293,85 +4027,6 @@ class ShotsMixin:
         return ", ".join(all_negative)
     
 
-    def _extract_core_entities(self, dubbing, content_type):
-        """从配音文本中提取核心实体，直接作为视觉主体
-        
-        这是最关键的步骤：确保配音文本说的什么，SD生成的图片就是什么
-        例如："伊朗革命卫队正式宣布" → "Iranian Revolutionary Guard, military announcement, official statement"
-        
-        增强版：使用增强版内容识别模块，支持：
-        1. 更准确的国家/地点识别（如"厄立特里亚"不再是"俄罗斯"）
-        2. 上下文引用解析（如"那里"能关联到前面提到的国家）
-        3. 更完整的实体映射
-        """
-        if not dubbing:
-            return ""
-        
-        dubbing_clean = dubbing.strip()
-        entities = []
-        
-        # 优先使用增强版识别器
-        if ENHANCED_RECOGNITION_AVAILABLE:
-            try:
-                recognizer = get_enhanced_recognizer()
-                # 更新上下文（用于处理"那里"等引用）
-                recognizer.update_context(dubbing_clean)
-                
-                # 识别实体
-                recognized = recognizer.identify_entities(dubbing_clean)
-                
-                # 添加上下文引用（最重要，如"那里"→朝鲜）
-                if recognized['context_references']:
-                    for cn_name, en_value in recognized['context_references']:
-                        entities.append(f"in {en_value.split(',')[0]}")
-                
-                # 添加国家
-                if recognized['countries']:
-                    entities.extend(recognized['countries'][:2])
-                
-                # 添加组织
-                if recognized['organizations']:
-                    entities.extend(recognized['organizations'][:2])
-                
-                # 添加军事相关
-                if recognized['military']:
-                    entities.extend(recognized['military'][:3])
-                
-                # 添加城市
-                if recognized['cities']:
-                    entities.extend(recognized['cities'][:2])
-                
-                # 添加地区
-                if recognized['regions']:
-                    entities.extend(recognized['regions'][:1])
-                
-                if entities:
-                    return ", ".join(entities)
-                
-            except Exception as e:
-                self._log_exception("⚠️ 增强版实体识别失败，使用内置识别", e)
-        
-        # 回退到内置识别逻辑（使用模块级常量，避免重复实例化）
-        for mapping, mtype in _ENTITY_ALL_MAPPINGS:
-            for cn_key, en_value in mapping.items():
-                if cn_key in dubbing_clean:
-                    entities.append(en_value)
-                    break
-
-        if content_type:
-            content_lower = content_type.lower()
-            if 'military' in content_lower:
-                entities.append('military scene, combat zone')
-            elif 'politics' in content_lower:
-                entities.append('political scene, government setting')
-            elif 'science' in content_lower:
-                entities.append('scientific scene, laboratory')
-
-        if entities:
-            return ", ".join(entities)
-
-        return ""
-
     def _analyze_and_generate_sd_prompt(self, text, content_type, custom_theme='', custom_visual_tone='',
                                          theme_elements=None, shot_index=-1):
         """分析文本语义并生成SD提示词 - 自适应回退方案
@@ -4396,8 +4051,8 @@ class ShotsMixin:
             try:
                 from video_generator.model_profiles import detect_model_type
                 model_type = detect_model_type(mn)
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin._analyze_and_generate_sd_prompt", _diag_exc, "warning")
 
         user_selected_styles = self.get_selected_styles() if hasattr(self, 'get_selected_styles') else []
         is_non_realistic = False
@@ -4494,7 +4149,7 @@ class ShotsMixin:
 
         # 先用 _translate_to_english 做精确/子串匹配
         result = self._translate_to_english(chinese_text)
-        if result and not re.search(r'[\u4e00-\u9fff]', result):
+        if result and not _RE_HOT_005.search(result):
             return result
 
         # 策略2：拆分后逐段翻译再拼装
@@ -4506,7 +4161,7 @@ class ShotsMixin:
             if not part:
                 continue
             tr = self._translate_to_english(part)
-            if tr and not re.search(r'[\u4e00-\u9fff]', tr):
+            if tr and not _RE_HOT_005.search(tr):
                 translated_parts.append(tr)
             else:
                 # 尝试逐字/逐词匹配
@@ -4518,7 +4173,7 @@ class ShotsMixin:
                     for length in range(min(4, len(part) - i), 0, -1):
                         sub = part[i:i+length]
                         sub_tr = _TRANSLATION_MAPPING.get(sub, '')
-                        if sub_tr and not re.search(r'[\u4e00-\u9fff]', sub_tr):
+                        if sub_tr and not _RE_HOT_005.search(sub_tr):
                             sub_parts.append(sub_tr)
                             i += length
                             matched = True
@@ -4643,7 +4298,7 @@ class ShotsMixin:
         SD3:    自然语言 + 少量关键词
         """
         # 移除可能残留的中文
-        clean_parts = [re.sub(r'[\u4e00-\u9fff]+', '', p).strip() for p in unique_parts]
+        clean_parts = [_RE_HOT_002.sub('', p).strip() for p in unique_parts]
         clean_parts = [p for p in clean_parts if p]
 
         if model_type in ('flux', 'sd3'):
@@ -4722,205 +4377,6 @@ class ShotsMixin:
     # =======================================================================
 
     
-
-    def _robust_json_parse(self, result, shots_count):
-        """健壮的JSON解析函数，处理各种格式
-        
-        返回: (applied_count, log_message)
-        """
-        
-        applied_count = 0
-        log_message = ""
-        
-        # 方法1: 直接尝试 json.loads
-        try:
-            data = json.loads(result)
-            if isinstance(data, dict):
-                for key, value in data.items():
-                    if isinstance(value, str) and len(value) > 10:
-                        idx = int(key) if key.isdigit() else None
-                        if idx is not None and 0 <= idx < shots_count:
-                            applied_count += 1
-                if applied_count > 0:
-                    return applied_count, f"直接解析成功: {applied_count}个"
-        except Exception:
-            pass
-        
-        # 方法2: 尝试提取JSON数组或对象
-        patterns = [
-            (r'\[[\s\S]*\]', '数组'),
-            (r'\{[\s\S]*\}', '对象'),
-        ]
-        
-        for pattern, pattern_name in patterns:
-            match = re.search(pattern, result)
-            if match:
-                try:
-                    data = json.loads(match.group())
-                    
-                    # 格式A: {"0": "xxx", "1": "yyy"}
-                    if isinstance(data, dict) and all(k.isdigit() for k in data.keys()):
-                        for i in range(shots_count):
-                            if str(i) in data and len(data[str(i)]) > 10:
-                                applied_count += 1
-                        if applied_count > 0:
-                            return applied_count, f"字典格式解析成功: {applied_count}个"
-                    
-                    # 格式B: ["xxx", "yyy"]
-                    elif isinstance(data, list) and len(data) > 0:
-                        if isinstance(data[0], str):
-                            applied_count = sum(1 for x in data if isinstance(x, str) and len(x) > 10)
-                            if applied_count > 0:
-                                return applied_count, f"数组格式解析成功: {applied_count}个"
-                        
-                        # 格式C: [{"scene_id": 1, "prompt": "xxx"}]
-                        elif isinstance(data[0], dict):
-                            for item in data:
-                                sid = item.get('scene_id')
-                                p = item.get('prompt')
-                                if sid and p and len(p) > 10:
-                                    if 1 <= sid <= shots_count:
-                                        applied_count += 1
-                            if applied_count > 0:
-                                return applied_count, f"scene_id格式解析成功: {applied_count}个"
-                    
-                    # 格式D: {"prompts": ["xxx", "yyy"]}
-                    elif isinstance(data, dict) and 'prompts' in data:
-                        prompts = data.get('prompts', [])
-                        if isinstance(prompts, list):
-                            applied_count = sum(1 for x in prompts if isinstance(x, str) and len(x) > 10)
-                            if applied_count > 0:
-                                return applied_count, f"prompts格式解析成功: {applied_count}个"
-                    
-                    # 格式E: {"scenes": [{"scene_id": 1, "prompt": "xxx"}]}
-                    elif isinstance(data, dict) and 'scenes' in data:
-                        scenes = data.get('scenes', [])
-                        if isinstance(scenes, list):
-                            for item in scenes:
-                                sid = item.get('scene_id')
-                                p = item.get('prompt')
-                                if sid and p and len(p) > 10:
-                                    if 1 <= sid <= shots_count:
-                                        applied_count += 1
-                            if applied_count > 0:
-                                return applied_count, f"scenes格式解析成功: {applied_count}个"
-                except json.JSONDecodeError:
-                    continue
-        
-        # 方法3: 逐行解析 key: value 格式
-        lines = result.split('\n')
-        parsed = {}
-        for line in lines:
-            line = line.strip()
-            if not line or ':' not in line:
-                continue
-            # 尝试提取数字key
-            for num in re.findall(r'^\s*["\']?(\d+)["\']?\s*:', line):
-                # 尝试提取引号中的内容
-                match = re.search(r':\s*["\'](.+?)["\']', line)
-                if match:
-                    parsed[num] = match.group(1)
-        
-        if parsed:
-            applied_count = sum(1 for v in parsed.values() if len(v) > 10)
-            if applied_count > 0:
-                return applied_count, f"逐行解析成功: {applied_count}个"
-        
-        return 0, "无法解析"
-        
-
-    def _translate_theme_elements_to_english(self, theme_elements):
-        """将主题元素翻译成英文（双层策略 + 自动学习）
-        
-        策略：
-        1. 字典匹配（快速，覆盖常用词）
-        2. LLM批量翻译（智能，处理生僻词，结果自动加入字典）
-        """
-        if not theme_elements:
-            return []
-        
-        result = []
-        untranslated = []
-        
-        # === 第一层：字典快速匹配 ===
-        for elem in theme_elements:
-            translation = self._get_translation_from_dict(elem)
-            if translation:
-                result.append(translation)
-            else:
-                untranslated.append(elem)
-                result.append(elem)  # 暂时保留中文
-        
-        # === 第二层：LLM批量翻译未命中的词汇 ===
-        if untranslated and is_llm_available():
-            try:
-                translated_map = self._batch_translate_with_llm(untranslated)
-                if translated_map:
-                    # 更新结果列表并自动学习新词汇
-                    for i, elem in enumerate(theme_elements):
-                        if elem in translated_map:
-                            result[i] = translated_map[elem]
-                            # 自动加入字典（下次直接使用）
-                            self._add_to_translation_cache(elem, translated_map[elem])
-                            self.log(f"🌐 LLM翻译: '{elem}' → '{translated_map[elem]}' (已缓存)")
-            except Exception as e:
-                self._log_exception("⚠️ LLM翻译失败，使用原文", e)
-        
-        return result
-    
-
-    def _batch_translate_with_llm(self, words_list):
-        """使用Ollama批量翻译中文词汇为英文
-        
-        Args:
-            words_list: 需要翻译的中文词汇列表
-            
-        Returns:
-            dict: {中文: 英文} 的映射字典，失败返回空字典
-        """
-        if not words_list:
-            return {}
-        
-        try:
-            # 构造翻译提示词
-            words_str = ', '.join(words_list)
-            prompt = f"""请将以下中文词汇翻译成英文，以JSON格式返回结果。
-
-中文词汇：{words_str}
-
-要求：
-1. 只返回JSON格式，不要其他解释
-2. 格式示例：{{"东京": "Tokyo", "女性": "woman"}}
-3. 保持简洁，每个词用最常用的英文翻译
-
-返回："""
-            
-            model = self._get_current_model()
-            if not model:
-                model = "gemma3:4b"
-            model_list = [model, "gemma3:4b", "qwen3:8b", "mistral"]
-            
-            result_text, _ = call_ollama_model(
-                model_list=model_list,
-                system_prompt="You are a translator. Translate Chinese words to English. Output only JSON format like {\"中文\": \"English\"}.",
-                user_prompt=prompt,
-                log_callback=self.log,
-                num_predict=500,
-                num_ctx=1532,
-                llm_config=getattr(self, 'current_llm_config', None),
-                timeout=Config.API_TIMEOUT_LLM_PROMPT
-            )
-            
-            if result_text:
-                json_match = re.search(r'\{[^}]+\}', result_text)
-                if json_match:
-                    translated_dict = json.loads(json_match.group())
-                    return translated_dict
-            
-            return {}
-        except Exception as e:
-            self._log_exception("⚠️ LLM批量翻译异常", e)
-            return {}
 
     # =======================================================================
     # 第八部分：文本翻译与主题分析 (行 6819-7221)
@@ -5057,8 +4513,8 @@ class ShotsMixin:
                     theme_info['emotional_tone'] = emotion_match
                     if not theme_info.get('visual_tone'):
                         theme_info['visual_tone'] = emotion_match
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.extract_theme_info", _diag_exc, "warning")
 
             if '视觉基调' in cleaned_result:
                 tone_match = cleaned_result.split('视觉基调')[1].split('\n')[0].replace('：', '').replace(':', '').strip()
@@ -5076,8 +4532,8 @@ class ShotsMixin:
                     if en_style_match and en_style_match != '无':
                         theme_info['visual_style_en'] = en_style_match
                         theme_info['visual_style'] = en_style_match
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.extract_theme_info", _diag_exc, "warning")
 
             cn_style_text = cleaned_result
             if '英文视觉风格' in cn_style_text:
@@ -5138,15 +4594,15 @@ class ShotsMixin:
                                 matched_strategy = value
                                 break
                         theme_info['visual_narrative_strategy'] = matched_strategy or strategy_match
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.extract_theme_info", _diag_exc, "warning")
 
             # 提取纠错说明并应用纠正
             correction_dict = {}
             skipped_noop = 0
-            self.log(f"   🔍 检查是否存在'纠错说明'...")
+            self.log("   🔍 检查是否存在'纠错说明'...")
             if '纠错说明' in cleaned_result:
-                self.log(f"   🔍 找到纠错说明，正在解析...")
+                self.log("   🔍 找到纠错说明，正在解析...")
                 try:
                     after_correction = cleaned_result.split('纠错说明')[1]
                     
@@ -5229,9 +4685,8 @@ class ShotsMixin:
                                                 # 非同音替换，可能是LLM幻觉，跳过
                                                 skipped_noop += 1
                                                 continue
-                                        except ImportError:
-                                            # pypinyin不可用时，保守策略：保留纠错（宁可误纠也不漏纠）
-                                            pass
+                                        except ImportError as _diag_exc:                                            # pypinyin不可用时，保守策略：保留纠错（宁可误纠也不漏纠）
+                                            log_swallowed("shots:ShotsMixin.extract_theme_info", _diag_exc, "debug")
                                     correction_dict[old_simplified] = new_simplified
                                     if old_simplified != old or new_simplified != new:
                                         self.log(f"   🔄 纠错项繁→简: {old}→{new} ⇒ {old_simplified}→{new_simplified}")
@@ -5267,12 +4722,12 @@ class ShotsMixin:
                                 theme_info['theme_elements'] = corrected_elements
                             
                             theme_info['correction_dict'] = correction_dict
-                            self.log(f"   ✅ 纠错已应用到主题信息")
+                            self.log("   ✅ 纠错已应用到主题信息")
                         else:
-                            self.log(f"   ✅ 无有效纠错项（所有纠错前后内容相同），文本无需纠错")
+                            self.log("   ✅ 无有效纠错项（所有纠错前后内容相同），文本无需纠错")
                             theme_info['correction_dict'] = {}
                     else:
-                        self.log(f"   ℹ️ 纠错说明为'无'，无需纠错")
+                        self.log("   ℹ️ 纠错说明为'无'，无需纠错")
                         theme_info['correction_dict'] = {}
                 except Exception as e:
                     self.log(f"   ⚠️ 解析纠错说明失败: {e}")
@@ -5285,7 +4740,6 @@ class ShotsMixin:
 
         if theme_info:
             try:
-                import unicodedata
                 _t2s_map = str.maketrans({
                     '亞': '亚', '羅': '罗', '權': '权', '軍': '军', '戰': '战',
                     '國': '国', '際': '际', '濟': '济', '製': '制', '歷': '历',
@@ -5308,7 +4762,7 @@ class ShotsMixin:
                 _simplified_fields = {}
                 for key in ['core_theme', 'visual_tone', 'content_type']:
                     val = theme_info.get(key, '')
-                    if val and re.search(r'[\u4e00-\u9fff]', val):
+                    if val and _RE_HOT_005.search(val):
                         new_val = val.translate(_t2s_map)
                         if new_val != val:
                             _simplified_fields[key] = (val, new_val)
@@ -5342,168 +4796,10 @@ class ShotsMixin:
                     if asr_changed:
                         self.log(f"   🔄 主题元素ASR纠错: {elems} → {asr_fixed}")
                         theme_info['theme_elements'] = asr_fixed
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.extract_theme_info", _diag_exc, "warning")
 
         return theme_info
-
-
-    def quick_theme_consistency_check(self, shots, theme_info):
-        """快速主题一致性预检查（轻量级，不调用LLM）
-        
-        检查策略：
-        1. 中文主题关键词在description中匹配
-        2. 英文主题关键词在prompt中匹配（仅使用翻译字典，不调用LLM）
-        3. 内容类型关键词匹配
-        4. 只要命中任一即视为一致
-        
-        返回: (是否一致, 偏离数量, 总检查数, 偏离索引列表)
-        """
-        if not theme_info.get('core_theme'):
-            return True, 0, len(shots), []
-        
-        core_theme = theme_info['core_theme']
-        theme_elements = theme_info.get('theme_elements', [])
-        content_type = theme_info.get('content_type', '')
-        
-        check_keywords_cn = []
-        for elem in theme_elements:
-            for word in elem.split():
-                if len(word) >= 2:
-                    check_keywords_cn.append(word)
-        for word in core_theme.split():
-            if len(word) >= 2:
-                check_keywords_cn.append(word)
-        check_keywords_cn = list(set(check_keywords_cn))
-        
-        check_keywords_en = []
-        for elem in theme_elements:
-            trans = self._get_translation_from_dict(elem)
-            if trans:
-                for word in trans.lower().split():
-                    if len(word) > 3:
-                        check_keywords_en.append(word)
-        trans = self._get_translation_from_dict(core_theme)
-        if trans:
-            for word in trans.lower().split():
-                if len(word) > 3:
-                    check_keywords_en.append(word)
-        check_keywords_en = list(set(check_keywords_en))
-        
-        content_type_keywords = {
-            '军事': ['military', 'soldier', 'war', 'weapon', 'combat', 'tank', 'missile', 'navy', 'army'],
-            '新闻': ['news', 'press', 'journalist', 'reporter', 'broadcast', 'media'],
-            '科普': ['science', 'laboratory', 'research', 'experiment', 'technology', 'data'],
-            '历史': ['historical', 'ancient', 'heritage', 'classical', 'period', 'dynasty'],
-            '财经': ['business', 'economy', 'finance', 'stock', 'market', 'corporate'],
-            '文化': ['culture', 'art', 'museum', 'tradition', 'heritage', 'literature'],
-            '自然': ['nature', 'landscape', 'wildlife', 'environment', 'mountain', 'ocean'],
-            '体育': ['sport', 'athlete', 'competition', 'stadium', 'game', 'race'],
-        }
-        content_en = []
-        for ct_key, ct_words in content_type_keywords.items():
-            if ct_key in content_type:
-                content_en.extend(ct_words)
-        content_en = list(set(content_en))
-        
-        self.log(f"\n🔍 快速预检查:")
-        self.log(f"   core_theme: '{core_theme}'")
-        self.log(f"   中文关键词({len(check_keywords_cn)}个): {check_keywords_cn[:10]}")
-        self.log(f"   英文关键词({len(check_keywords_en)}个): {check_keywords_en[:10]}")
-        self.log(f"   内容类型关键词({len(content_en)}个): {content_en[:8]}")
-        
-        deviation_count = 0
-        deviation_indices = []
-        
-        for i, shot in enumerate(shots):
-            prompt = shot.get('prompt_en', '').lower()
-            description = shot.get('description', '').lower()
-            combined = prompt + ' ' + description
-            
-            has_theme_element = False
-            
-            if any(kw in description for kw in check_keywords_cn):
-                has_theme_element = True
-            
-            if not has_theme_element and any(kw in combined for kw in check_keywords_en):
-                has_theme_element = True
-            
-            if not has_theme_element and any(kw in prompt for kw in content_en):
-                has_theme_element = True
-            
-            if not has_theme_element:
-                deviation_count += 1
-                deviation_indices.append(i)
-        
-        total_checked = len(shots)
-        is_consistent = deviation_count == 0
-        
-        self.log(f"📊 检查结果: {deviation_count}/{total_checked} 偏离")
-        
-        return is_consistent, deviation_count, total_checked, deviation_indices
-    
-
-    def validate_theme_consistency(self, shots, theme_info, deviation_indices=None):
-        """验证分镜的主题一致性，偏离时自动修正提示词
-        
-        限制：最多修正10个分镜，避免无限循环
-        """
-        if not theme_info.get('core_theme'):
-            return True, "未提取到主题信息，跳过一致性检查"
-
-        core_theme = theme_info['core_theme']
-        theme_elements = theme_info.get('theme_elements', [])
-        visual_tone = theme_info.get('visual_tone', '')
-
-        consistency_issues = []
-        fixed_count = 0
-
-        if deviation_indices is not None:
-            indices_to_fix = list(deviation_indices)
-        else:
-            indices_to_fix = []
-
-        MAX_FIX_COUNT = 10
-        indices_to_fix = indices_to_fix[:MAX_FIX_COUNT]
-
-        if len(deviation_indices or []) > MAX_FIX_COUNT:
-            self.log(f"   ⚠️ 偏离数量过多({len(deviation_indices)}个)，仅修正前{MAX_FIX_COUNT}个以避免耗时过长")
-
-        for i in indices_to_fix:
-            if i >= len(shots):
-                continue
-            shot = shots[i]
-            consistency_issues.append(f"分镜{i+1}")
-            
-            if is_llm_available() and shot.get('description'):
-                try:
-                    dubbing = shot['description']
-                    content_type = shot.get('content_type', 'general')
-                    corrected = self._generate_prompt_with_llm(
-                        dubbing, content_type,
-                        prompt_type=self.prompt_type_var.get() if hasattr(self, 'prompt_type_var') else "SD提示词",
-                        core_theme=core_theme,
-                        visual_tone=visual_tone,
-                        theme_elements=theme_elements
-                    )
-                    if corrected and len(corrected) > 20:
-                        shot['prompt_en'] = corrected
-                        fixed_count += 1
-                        self.log(f"   ✅ 分镜{i+1}已修正")
-                except Exception:
-                    pass
-
-        if consistency_issues:
-            total_deviant = len(deviation_indices) if deviation_indices else len(indices_to_fix)
-            msg = f"发现{total_deviant}个偏离主题的分镜"
-            if fixed_count > 0:
-                msg += f"，已自动修正{fixed_count}个"
-            if total_deviant > MAX_FIX_COUNT:
-                msg += f"（仅修正前{MAX_FIX_COUNT}个）"
-            return False, msg
-
-        return True, "主题一致性检查通过"
-    
 
 
     def generate_shots(self, auto_mode=False):
@@ -5518,8 +4814,6 @@ class ShotsMixin:
         analysis_result = ""
         theme_info = {}
         
-        whisper_model_loaded = False
-        whisper_used_gpu = False
         
         _shots_start_time = time.time()
         
@@ -5548,7 +4842,7 @@ class ShotsMixin:
                         set_ollama_available_global(False)
                         self.log("❌ 大模型服务不可用")
                         if not auto_mode:
-                            self.root.after(0, lambda: messagebox.showwarning(
+                            self.ui_call(lambda: messagebox.showwarning(
                                 "大模型服务不可用",
                                 "本地Ollama未运行，且未启用云端大模型！\n\n"
                                 "分镜生成需要大模型进行：\n"
@@ -5579,8 +4873,8 @@ class ShotsMixin:
 
             try:
                 prompt_cache.clear()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "warning")
 
             try:
                 if hasattr(self, 'state_manager') and isinstance(self.state_manager, dict):
@@ -5601,20 +4895,20 @@ class ShotsMixin:
                             'generated': False,
                             'path': None
                         }
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
 
             try:
                 if hasattr(self, 'data_bus') and isinstance(self.data_bus, dict):
                     self.data_bus.clear()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
 
             try:
                 if hasattr(self, 'event_system') and isinstance(self.event_system, dict):
                     self.event_system.clear()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
 
             self.log("🗑️ 已清除历史缓存（保留音频转录缓存以加速重复生成）")
             
@@ -5648,15 +4942,14 @@ class ShotsMixin:
                     self._safe_release_whisper_gpu()
                     if was_on_gpu:
                         self.log("   ✅ Whisper GPU 资源已释放（缓存命中）")
-                whisper_used_gpu = False
             else:
                 # 检查是否启用云端语音识别
                 cloud_asr_enabled = False
                 try:
                     from video_generator.cloud_llm_client import is_cloud_asr_enabled, call_cloud_asr
                     cloud_asr_enabled = is_cloud_asr_enabled()
-                except ImportError:
-                    pass
+                except ImportError as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
                 
                 if cloud_asr_enabled:
                     self.update_task_progress("正在使用云端Whisper识别...", 20)
@@ -5669,7 +4962,6 @@ class ShotsMixin:
                     if cloud_segments is not None and len(cloud_segments) > 0:
                         segments = cloud_segments
                         full_text = cloud_text
-                        whisper_used_gpu = False
                         
                         self.log(f"✅ 云端语音识别完成，共 {len(segments)} 个片段")
                         
@@ -5711,10 +5003,9 @@ class ShotsMixin:
                                 self.whisper_model = self.whisper_model.to("cuda")
                                 torch.cuda.synchronize()
                                 self._whisper_on_gpu = True
-                                whisper_used_gpu = True
                                 self.log(f"✅ Whisper {whisper_model_size} 已迁移到GPU")
                             else:
-                                self.log(f"🖥️ 使用CPU模式 (GPU不可用)")
+                                self.log("🖥️ 使用CPU模式 (GPU不可用)")
                         except Exception as e:
                             self._log_exception("⚠️ Whisper迁移GPU失败，使用CPU", e)
                     else:
@@ -5752,12 +5043,10 @@ class ShotsMixin:
                                     _whisper_load_hb_t.join(timeout=2)
                                 
                                 self._whisper_model_size = whisper_model_size
-                                whisper_model_loaded = True
                                 self._whisper_on_gpu = True
-                                whisper_used_gpu = True
                                 self.log(f"✅ Whisper {whisper_model_size} 加载成功 (GPU加速)")
                             else:
-                                self.log(f"🖥️ 使用CPU模式 (GPU不可用)")
+                                self.log("🖥️ 使用CPU模式 (GPU不可用)")
                                 self.log(f"   使用模型: Whisper {whisper_model_size}")
                                 self.update_task_progress(f"正在加载Whisper {whisper_model_size}模型...", 22)
                                 local_model = get_whisper_model_path(whisper_model_size)
@@ -5766,9 +5055,7 @@ class ShotsMixin:
                                     self.log(f"   使用本地模型: {local_model}")
                                 self.whisper_model = whisper.load_model(model_arg, device="cpu")
                                 self._whisper_model_size = whisper_model_size
-                                whisper_model_loaded = True
                                 self._whisper_on_gpu = False
-                                whisper_used_gpu = False
                                 self.log(f"✅ Whisper {whisper_model_size} 加载成功 (CPU模式)")
                         except Exception as e:
                             self._log_exception("⚠️ GPU加载失败，回退到CPU", e)
@@ -5779,7 +5066,6 @@ class ShotsMixin:
                                 if local_model:
                                     self.log(f"   使用本地模型: {local_model}")
                                 self.whisper_model = _whisper_fallback.load_model(model_arg, device="cpu")
-                                whisper_model_loaded = True
                                 self._whisper_on_gpu = False
                                 self.log(f"✅ Whisper {whisper_model_size} 加载成功 (CPU模式)")
                             except Exception as e2:
@@ -5848,8 +5134,8 @@ class ShotsMixin:
                     # 先清理result对象（可能间接引用模型内部张量），再释放模型
                     try:
                         del result
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "warning")
                     self._safe_release_whisper_gpu()
                     if was_on_gpu:
                         self.log("   ✅ Whisper 模型已彻底卸载（GPU + CPU 内存已释放）")
@@ -5963,17 +5249,15 @@ class ShotsMixin:
                         if status_resp.status_code == 200:
                             loaded = status_resp.json().get('models', [])
                             _ollama_model_already_loaded = len(loaded) > 0
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "warning")
             else:
                 if len(full_text) > 20:
                     llm_ready = is_llm_available()
-                    ollama_connected = False
                     
                     if not llm_ready:
                         if check_ollama_available():
                             set_ollama_available_global(True)
-                            ollama_connected = True
                             llm_ready = True
                             self.log("✅ 已连接到Ollama服务")
                         else:
@@ -5981,7 +5265,6 @@ class ShotsMixin:
                             self.log("   尝试自动启动Ollama服务...")
                             if try_start_ollama_service():
                                 set_ollama_available_global(True)
-                                ollama_connected = True
                                 llm_ready = True
                                 self.log("✅ Ollama服务已启动并连接成功")
                             else:
@@ -5995,8 +5278,8 @@ class ShotsMixin:
                             try:
                                 from video_generator.cloud_llm_client import is_cloud_llm_active
                                 _cloud_llm_active = is_cloud_llm_active()
-                            except ImportError:
-                                pass
+                            except ImportError as _diag_exc:
+                                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
                             
                             user_model = self._get_current_model()
                             if _cloud_llm_active:
@@ -6009,7 +5292,7 @@ class ShotsMixin:
                                 else:
                                     candidate_models = [user_model]
                                     self.log(f"⚠️ 用户指定的模型 {user_model} 不在可用列表中，仍将尝试使用")
-                                self.log(f"🤖 启动本地大模型分析...")
+                                self.log("🤖 启动本地大模型分析...")
                                 self.log(f"   使用模型: {user_model}")
                                 self.log(f"   可用模型数: {len(available_models)}个")
                             
@@ -6025,7 +5308,7 @@ class ShotsMixin:
                             if custom_visual_tone:
                                 self.log(f"   🎨 自定义视觉基调: {custom_visual_tone}")
                             if not custom_theme and not custom_visual_tone:
-                                self.log(f"   💡 提示: 可在高级设置中自定义主题和基调")
+                                self.log("   💡 提示: 可在高级设置中自定义主题和基调")
                             
                             # 使用线程池执行大模型调用
                             
@@ -6112,7 +5395,7 @@ class ShotsMixin:
                                             self.log(f"❌ 重启Ollama异常: {restart_err}")
                                             break
                                     else:
-                                        self.log(f"   等待模型分析中...")
+                                        self.log("   等待模型分析中...")
                                     
                                     start_time = time.time()
                                     analysis_result = call_ollama_with_model(selected_model)
@@ -6126,7 +5409,7 @@ class ShotsMixin:
                                     else:
                                         self.log(f"⚠️ 模型 {selected_model} 返回空结果")
                                         if _retry_count < _max_retries:
-                                            self.log(f"   将重启Ollama后重试...")
+                                            self.log("   将重启Ollama后重试...")
                                         
                                 except Exception as e:
                                     error_msg = str(e).lower()
@@ -6135,24 +5418,24 @@ class ShotsMixin:
                                     if "timeout" in error_msg or "timed out" in error_msg:
                                         self.log(f"   ❌ 模型响应超时（当前超时设置: {Config.API_TIMEOUT_LLM_ANALYSIS}秒）")
                                         if _retry_count < _max_retries:
-                                            self.log(f"   将重启Ollama后重试...")
+                                            self.log("   将重启Ollama后重试...")
                                         else:
-                                            self.log(f"   💡 建议: 1) 在设置中切换更小的模型  2) 检查GPU显存是否充足  3) 关闭其他占用GPU的程序")
+                                            self.log("   💡 建议: 1) 在设置中切换更小的模型  2) 检查GPU显存是否充足  3) 关闭其他占用GPU的程序")
                                     elif "connection" in error_msg or "refused" in error_msg:
-                                        self.log(f"   ❌ Ollama服务连接失败")
+                                        self.log("   ❌ Ollama服务连接失败")
                                         if _retry_count < _max_retries:
-                                            self.log(f"   将重启Ollama后重试...")
+                                            self.log("   将重启Ollama后重试...")
                                         else:
-                                            self.log(f"   💡 请检查Ollama是否正常运行")
+                                            self.log("   💡 请检查Ollama是否正常运行")
                                     else:
                                         if _retry_count < _max_retries:
-                                            self.log(f"   将重启Ollama后重试...")
+                                            self.log("   将重启Ollama后重试...")
                                         else:
-                                            self.log(f"   💡 请检查Ollama服务是否正常运行，或更换模型重试")
+                                            self.log("   💡 请检查Ollama服务是否正常运行，或更换模型重试")
                             
                             if not analysis_result:
                                 self.log(f"\n❌ 模型 {selected_model} 调用失败（已重试 {_max_retries} 次）")
-                                self.log(f"   💡 请在设置中切换其他模型后重试")
+                                self.log("   💡 请在设置中切换其他模型后重试")
                                 set_ollama_available_global(False)
                                 self.log("🧹 Ollama标记为不可用，GPU显存将在空闲时自动释放")
                                 _ollama_model_already_loaded = False
@@ -6220,7 +5503,7 @@ class ShotsMixin:
                                 _ollama_model_already_loaded = True
                         
                         except Exception as e:
-                            self._log_exception(f"   ⚠️ 大模型分析过程出错", e)
+                            self._log_exception("   ⚠️ 大模型分析过程出错", e)
                             self.log("   将使用原始语音片段创建分镜")
                             theme_info = {
                                 'content_type': '', 
@@ -6245,7 +5528,7 @@ class ShotsMixin:
                                 self.log(f"🎨 使用用户指定的视觉基调: {user_custom_tone}")
                 else:
                     self.log(f"⚠️ 文本内容过短({len(full_text)}字符)，跳过大模型主题分析")
-                    self.log(f"   💡 提示: 主题分析需要至少20字符的文本内容")
+                    self.log("   💡 提示: 主题分析需要至少20字符的文本内容")
             
             # 步骤3: 生成提示词
             self.log("\n📍 步骤 3/4: 生成分镜提示词")
@@ -6272,14 +5555,14 @@ class ShotsMixin:
                             for mapping in [COUNTRY_MAPPING, ORGANIZATION_MAPPING, MILITARY_MAPPING]:
                                 for cn_name in mapping:
                                     known_entities.add(cn_name)
-                        except ImportError:
-                            pass
+                        except ImportError as _diag_exc:
+                            log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
                     if theme_info and theme_info.get('theme_elements'):
                         for elem in theme_info['theme_elements']:
                             if elem and len(elem) >= 2:
                                 known_entities.add(elem)
                     if theme_info and theme_info.get('core_theme') and len(theme_info['core_theme']) >= 2:
-                        for part in re.split(r'[，、,的与和及]', theme_info['core_theme']):
+                        for part in _RE_HOT_046.split(theme_info['core_theme']):
                             p = part.strip()
                             if p and len(p) >= 2:
                                 known_entities.add(p)
@@ -6301,7 +5584,7 @@ class ShotsMixin:
             pregenerated_prompts = {}
             
             self.log("\n🎨 预先为原始分镜生成提示词...")
-            self.log(f"   📋 流程说明: 先批量生成提示词 → 再创建分镜时直接使用")
+            self.log("   📋 流程说明: 先批量生成提示词 → 再创建分镜时直接使用")
             self.log(f"   🎨 视觉基调策略: 全局基调「{theme_info.get('visual_tone', '未指定')}」→ 按分镜内容自动差异化")
             self.update_task_progress(f"正在生成分镜提示词 (0/{len(final_tasks)})...", 62)
             
@@ -6355,9 +5638,9 @@ class ShotsMixin:
                         warmup_time = time.time() - warmup_start
                         self.log(f"✅ 模型预热完成 ({warmup_time:.1f}秒)")
                     except Exception as e:
-                        self._log_exception(f"⚠️ 模型预热失败", e)
+                        self._log_exception("⚠️ 模型预热失败", e)
                 except Exception as e:
-                    self._log_exception(f"⚠️ 模型预热失败", e)
+                    self._log_exception("⚠️ 模型预热失败", e)
             
             # 获取用户预设的风格（高级设置面板）
             user_selected_styles = self.get_selected_styles()
@@ -6542,8 +5825,8 @@ class ShotsMixin:
                                     try:
                                         from video_generator.model_profiles import detect_model_type
                                         _mt = detect_model_type(_mn)
-                                    except Exception:
-                                        pass
+                                    except Exception as _diag_exc:
+                                        log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "warning")
                                 _user_styles = self.get_selected_styles() if hasattr(self, 'get_selected_styles') else []
                                 pregenerated_prompts[idx] = ARVPromptTemplates.generate_prompt(dubbing, theme_info.get('content_type', ''), theme_info.get('core_theme', ''), theme_info.get('visual_tone', ''), model_type=_mt, user_styles=_user_styles, shot_index=idx)
                             else:
@@ -6565,7 +5848,7 @@ class ShotsMixin:
             # 步骤4: 创建分镜并后处理
             self.log("\n📍 步骤 4/4: 创建分镜与后处理")
             self.update_task_progress("正在创建分镜...", 80)
-            self.log(f"📝 基于语音片段创建分镜（提示词已预生成，将应用差异化基调）")
+            self.log("📝 基于语音片段创建分镜（提示词已预生成，将应用差异化基调）")
             
             if not self.task_running:
                 self.log("❌ 任务已被取消")
@@ -6573,7 +5856,7 @@ class ShotsMixin:
             
             global_content_type = theme_info.get('content_type', 'general')
             shot_tasks = []
-            for i, task in enumerate(final_tasks):
+            for task in final_tasks:
                 shot_text = task['text']
                 shot_content_type = global_content_type
                 shot_start = task['start']
@@ -6668,6 +5951,12 @@ class ShotsMixin:
             shots = [shots_dict[i] for i in sorted(shots_dict.keys())]
             self.log(f"✅ 成功创建 {len(shots)} 个分镜（{effective_thread_count}线程并行，耗时 {elapsed_time:.1f}秒，速度 {len(shots)/elapsed_time:.1f}个/秒）")
 
+            # 取消检查：取消后不进入后处理/保存流程
+            if not self.task_running or self.task_cancelled:
+                self.log("❌ 任务已被取消，未保存分镜数据")
+                self.update_task_progress("任务已取消")
+                return
+
             self.log("   ✅ 保持原始时间戳，确保音画同步")
 
             shots_file = os.path.join(self.output_dir, "shots_data.json")
@@ -6676,7 +5965,7 @@ class ShotsMixin:
             if not shots:
                 self.log("❌ 未能生成分镜，请检查音频文件是否正确")
                 self.update_task_progress("就绪")
-                self.root.after(0, lambda: messagebox.showwarning("警告", "未能生成分镜，请检查音频文件是否正确"))
+                self.ui_call(lambda: messagebox.showwarning("警告", "未能生成分镜，请检查音频文件是否正确"))
                 return
             
             # 后处理：时间戳修复 + 合并过短 + 拆分超长
@@ -6694,12 +5983,17 @@ class ShotsMixin:
                 prev_end = shots[i-1]['end']
                 curr_start = shots[i]['start']
                 if curr_start < prev_end:
-                    overlap = prev_end - curr_start
+                    # 中点必须限制在前后两个分镜的有效区间内，避免重叠过大时产生负时长
+                    prev_start = shots[i-1]['start']
+                    curr_end = shots[i]['end']
                     mid_point = (curr_start + prev_end) / 2.0
-                    shots[i-1]['end'] = mid_point
-                    shots[i-1]['duration'] = mid_point - shots[i-1]['start']
-                    shots[i]['start'] = mid_point
-                    shots[i]['duration'] = shots[i]['end'] - mid_point
+                    mid_point = max(prev_start, min(curr_end, mid_point))
+                    if mid_point > prev_start:
+                        shots[i-1]['end'] = mid_point
+                        shots[i-1]['duration'] = mid_point - prev_start
+                    if curr_end > mid_point:
+                        shots[i]['start'] = mid_point
+                        shots[i]['duration'] = curr_end - mid_point
                     overlap_fixed += 1
             if overlap_fixed > 0:
                 self.log(f"   🔧 已修复 {overlap_fixed} 个时间戳重叠")
@@ -6824,10 +6118,10 @@ class ShotsMixin:
             for s in shots:
                 p = s.get('prompt_en', '')
                 if p:
-                    p = re.sub(r",?\s*'s\s+", ', ', p)
+                    p = _RE_HOT_017.sub(', ', p)
                     p = re.sub(r",?\s*\b's\b", '', p)
-                    p = re.sub(r',\s*,', ',', p)
-                    p = re.sub(r'^\s*,|,\s*$', '', p)
+                    p = _RE_HOT_003.sub(',', p)
+                    p = _RE_HOT_004.sub('', p)
                     if p != s.get('prompt_en', ''):
                         s['prompt_en'] = p
                         _broken_possessive += 1
@@ -6839,27 +6133,27 @@ class ShotsMixin:
                 p = s.get('prompt_en', '')
                 if p:
                     orig_p = p
-                    p = re.sub(r'\bbetween\s+and\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\bof\s+on\b', 'on', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\bwith\s+and\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\bfrom\s+to\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\band\s*,', ',', p, flags=re.IGNORECASE)
-                    p = re.sub(r',\s*\band\s+', ', ', p, flags=re.IGNORECASE)
-                    p = re.sub(r'(^|[\s,(])-\w{2,}', r'\1', p)
-                    p = re.sub(r'\b\w*ousne\b', '', p)
-                    p = re.sub(r'\b\w*icne\b', '', p)
-                    p = re.sub(r'\b\w*fulne\b', '', p)
-                    p = re.sub(r'\b\w*lessne\b', '', p)
-                    p = re.sub(r'\bemphas\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\b\w*ominou\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\b\w*debri\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\bof\s+and\b', '', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\bof\s+(\w+ing)\b', r'\1', p, flags=re.IGNORECASE)
-                    p = re.sub(r'\b(?:of|in|at|on|for|to|from|by|with)\s*,', ',', p, flags=re.IGNORECASE)
-                    p = re.sub(r'  +', ' ', p)
-                    p = re.sub(r'\s+,', ',', p)
-                    p = re.sub(r',\s*,', ',', p)
-                    p = re.sub(r'^\s*,|,\s*$', '', p)
+                    p = _RE_HOT_018.sub('', p)
+                    p = _RE_HOT_019.sub('on', p)
+                    p = _RE_HOT_020.sub('', p)
+                    p = _RE_HOT_021.sub('', p)
+                    p = _RE_HOT_022.sub(',', p)
+                    p = _RE_HOT_023.sub(', ', p)
+                    p = _RE_HOT_024.sub(r'\1', p)
+                    p = _RE_HOT_025.sub('', p)
+                    p = _RE_HOT_026.sub('', p)
+                    p = _RE_HOT_027.sub('', p)
+                    p = _RE_HOT_028.sub('', p)
+                    p = _RE_HOT_029.sub('', p)
+                    p = _RE_HOT_030.sub('', p)
+                    p = _RE_HOT_031.sub('', p)
+                    p = _RE_HOT_032.sub('', p)
+                    p = _RE_HOT_033.sub(r'\1', p)
+                    p = _RE_HOT_034.sub(',', p)
+                    p = _RE_HOT_009.sub(' ', p)
+                    p = _RE_HOT_010.sub(',', p)
+                    p = _RE_HOT_003.sub(',', p)
+                    p = _RE_HOT_004.sub('', p)
                     if p != orig_p:
                         s['prompt_en'] = p
                         _grammar_broken += 1
@@ -6873,8 +6167,8 @@ class ShotsMixin:
                 try:
                     from video_generator.model_profiles import detect_model_type as _dmt
                     _sd_mt = _dmt(_mn)
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "warning")
             for s in shots:
                 p = s.get('prompt_en', '')
                 if p:
@@ -6922,7 +6216,7 @@ class ShotsMixin:
                 if shots[0]['start'] > 0.1:
                     shots[0]['start'] = 0.0
                     shots[0]['duration'] = shots[0]['end'] - shots[0]['start']
-                    self.log(f"   🔧 首分镜起始时间已校准为0.0s")
+                    self.log("   🔧 首分镜起始时间已校准为0.0s")
                 if shots[-1]['end'] < audio_total_duration - 0.1:
                     shots[-1]['end'] = audio_total_duration
                     shots[-1]['duration'] = shots[-1]['end'] - shots[-1]['start']
@@ -6934,7 +6228,7 @@ class ShotsMixin:
             if abs(total_shots_duration - audio_total_duration) > 0.1:
                 self.log(f"   ⚠️ 时长差异: 分镜{total_shots_duration:.2f}s vs 音频{audio_total_duration:.2f}s")
             else:
-                self.log(f"   ✅ 时间戳验证通过")
+                self.log("   ✅ 时间戳验证通过")
             
             # 一次性完成：重新编号 + 浮点修复 + 保存
             for j in range(len(shots)):
@@ -6943,6 +6237,12 @@ class ShotsMixin:
                 shots[j]['start'] = round(shots[j]['start'], 3)
                 shots[j]['end'] = round(shots[j]['end'], 3)
                 shots[j]['duration'] = round(shots[j]['duration'], 3)
+
+            # 保存前最终取消检查，避免已取消任务仍写入文件并标记为已生成
+            if not self.task_running or self.task_cancelled:
+                self.log("❌ 任务已被取消，未保存分镜数据")
+                self.update_task_progress("任务已取消")
+                return
 
             with self.resource_lock:
                 self.shots_data = shots
@@ -6959,8 +6259,8 @@ class ShotsMixin:
             except Exception:
                 try:
                     os.remove(tmp_file)
-                except OSError:
-                    pass
+                except OSError as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
                 with open(shots_file, 'w', encoding='utf-8') as f:
                     json.dump(shots, f, ensure_ascii=False, indent=2)
             self.log(f"   ✅ 分镜数据已保存: {shots_file}")
@@ -6975,7 +6275,7 @@ class ShotsMixin:
             if gaps:
                 self.log(f"   📊 检测到 {len(gaps)} 个时间间隔，视频合成时将自动填充")
             else:
-                self.log(f"   ✅ 时间戳连续无间隔")
+                self.log("   ✅ 时间戳连续无间隔")
             
             # 显示完成信息
             _shots_elapsed = time.time() - _shots_start_time
@@ -7015,7 +6315,7 @@ class ShotsMixin:
                     except Exception as e:
                         self.log(f"❌ 更新脚本区域失败: {e}")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_script)
+                    self.ui_call(update_script)
             
             # 清理预生成的提示词缓存
             if hasattr(self, '_pregenerated_prompts'):
@@ -7053,8 +6353,8 @@ class ShotsMixin:
         finally:
             try:
                 self._unload_ollama_models(log_prefix="🧹 ")
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
             # _safe_release_whisper_gpu 已包含 del + gc.collect + empty_cache + synchronize
             if hasattr(self, 'whisper_model') and self.whisper_model:
                 self._safe_release_whisper_gpu()
@@ -7065,8 +6365,8 @@ class ShotsMixin:
                     import torch
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("shots:ShotsMixin.generate_shots", _diag_exc, "debug")
 
     def generate_shots_threaded(self):
         """生成分镜脚本（线程化版本）"""
@@ -7113,7 +6413,7 @@ class ShotsMixin:
                     except Exception as e:
                         self.log(f"⚠️ 清除脚本失败: {e}")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, clear_script)
+                    self.ui_call(clear_script)
             
             def generate_shots_worker():
                 self.pause_event.set()
@@ -7126,42 +6426,41 @@ class ShotsMixin:
                 finally:
                     try:
                         self._unload_ollama_models(log_prefix="🔄 分镜任务结束: ")
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "debug")
                     # _safe_release_whisper_gpu 已包含完整的 del + gc + empty_cache + synchronize
                     try:
                         if hasattr(self, 'whisper_model') and self.whisper_model:
                             self._safe_release_whisper_gpu()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "debug")
                     # 注意：不在 finally 中无条件清空 shots_data
                     # 分镜数据已保存到 shots_data.json 文件，内存中保留供后续"生成视频"使用
-                    # 仅在任务被取消时才清空内存中的分镜数据
-                    with self.task_lock:
-                        _was_cancelled = not self.task_running
+                    # 仅在任务被用户主动取消时才清空内存中的分镜数据
+                    _was_cancelled = self.task_cancelled
                     if _was_cancelled:
                         try:
                             if hasattr(self, 'shots_data') and self.shots_data:
                                 self.shots_data = []
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "debug")
                     try:
                         prompt_cache.clear()
                         image_cache.clear()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "warning")
                     try:
                         import torch
                         if torch.cuda.is_available():
                             torch.cuda.empty_cache()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "debug")
                     try:
                         gc.collect()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("shots:ShotsMixin.generate_shots_threaded.generate_shots_worker", _diag_exc, "debug")
                     with self.task_lock:
-                        was_cancelled = not self.task_running
+                        was_cancelled = self.task_cancelled
                         self.task_running = False
                         self.current_task_thread = None
                     self._set_action_buttons_state("normal")

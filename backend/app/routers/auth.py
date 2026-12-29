@@ -8,16 +8,15 @@ import time
 
 from ..database import get_db
 from ..models import User, MachineBinding, License, LicenseType
-from ..schemas import UserRegister, UserLogin, LoginResponse, PasswordResetRequest, PasswordResetConfirm
+from ..schemas import UserRegister, UserLogin, LoginResponse, PasswordResetRequest, PasswordResetConfirm, _validate_password_strength
 from ..auth import (
     get_current_user,
     hash_password,
     verify_password,
     create_access_token,
-    decode_token,
     check_login_rate_limit,
     record_login_failure,
-    clear_login_failures,
+    clear_login_failures
 )
 from ..services.license_service import (
     create_trial_license,
@@ -136,16 +135,26 @@ def _send_reset_email(email: str, code: str) -> bool:
         msg.attach(MIMEText(text_body, "plain", "utf-8"))
         msg.attach(MIMEText(html_body, "html", "utf-8"))
 
-        if smtp_port == 465:
-            server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10)
-        else:
-            server = smtplib.SMTP(smtp_host, smtp_port, timeout=10)
-            server.starttls()
+        server = None
+        try:
+            if smtp_port == 465:
+                server = smtplib.SMTP_SSL(smtp_host, smtp_port, timeout=10)
+            else:
+                server = smtplib.SMTP(smtp_host, smtp_port, timeout=10)
+                server.starttls()
 
-        server.login(smtp_user, smtp_pass)
-        server.sendmail(smtp_from, [email], msg.as_string())
-        server.quit()
-        return True
+            server.login(smtp_user, smtp_pass)
+            server.sendmail(smtp_from, [email], msg.as_string())
+            return True
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    try:
+                        server.close()
+                    except Exception:
+                        pass
     except Exception as e:
         logger.error(f"Failed to send reset email to {email}: {e}")
         return False
@@ -160,6 +169,8 @@ async def request_reset(data: PasswordResetRequest, request: Request, db: AsyncS
     client_ip = _get_real_ip(request)
     if not check_login_rate_limit(f"reset:{client_ip}"):
         raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
+    # 记录请求次数，使限流窗口真正生效
+    record_login_failure(f"reset:{client_ip}")
 
     result = await db.execute(select(User).filter(User.email == data.email))
     user = result.scalar_one_or_none()
@@ -176,7 +187,8 @@ async def request_reset(data: PasswordResetRequest, request: Request, db: AsyncS
 
     email_sent = _send_reset_email(data.email, code)
     if not email_sent:
-        logger.warning("Email send failed for %s, code: %s (display for debug only)", data.email, code)
+        # 不记录验证码明文，避免日志泄露可重置密码的凭证
+        logger.warning("Email send failed for %s", data.email)
         if stored:
             return {"message": "验证码已生成，邮件服务暂不可用，请联系客服获取验证码"}
         raise HTTPException(
@@ -202,8 +214,7 @@ async def confirm_reset(data: PasswordResetConfirm, db: AsyncSession = Depends(g
 
     # 验证新密码强度
     try:
-        from ..schemas import UserRegister
-        UserRegister.validate_password_strength.__func__(None, data.new_password)
+        _validate_password_strength(data.new_password)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -214,6 +225,7 @@ async def confirm_reset(data: PasswordResetConfirm, db: AsyncSession = Depends(g
 
     # 密码重置成功后清除该用户的登录失败记录，避免用户改完密码仍被限流锁定
     clear_login_failures(user.username)
+    clear_login_failures(f"admin:{user.username}")
 
     return {"message": "密码重置成功"}
 
@@ -224,6 +236,8 @@ async def register(user_data: UserRegister, request: Request, db: AsyncSession =
     client_ip = _get_real_ip(request)
     if not check_login_rate_limit(f"reg:{client_ip}"):
         raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
+    # 记录注册请求次数，使限流窗口真正生效
+    record_login_failure(f"reg:{client_ip}")
 
     if user_data.fingerprint:
         from sqlalchemy import func as sa_func
@@ -290,22 +304,19 @@ async def register(user_data: UserRegister, request: Request, db: AsyncSession =
 async def login(user_data: UserLogin, request: Request, db: AsyncSession = Depends(get_db)):
     from ..main import _get_real_ip
     client_ip = _get_real_ip(request)
-    # 管理员账号跳过登录限流检查
     result = await db.execute(select(User).filter(User.username == user_data.username))
     user = result.scalar_one_or_none()
-    is_admin_user = user and user.is_admin
 
-    if not is_admin_user:
-        if not check_login_rate_limit(user_data.username):
-            raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
-        if not check_login_rate_limit(f"ip:{client_ip}"):
-            raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
+    # 所有账号（含管理员）统一执行登录限流与失败记录
+    if not check_login_rate_limit(user_data.username):
+        raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
+    if not check_login_rate_limit(f"ip:{client_ip}"):
+        raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
 
     # 检查用户是否存在
     if not user or not verify_password(user_data.password, user.hashed_password):
-        if not is_admin_user:
-            record_login_failure(user_data.username)
-            record_login_failure(f"ip:{client_ip}")
+        record_login_failure(user_data.username)
+        record_login_failure(f"ip:{client_ip}")
         raise HTTPException(status_code=401, detail="用户名或密码错误")
 
     if not user.is_active:
@@ -317,7 +328,6 @@ async def login(user_data: UserLogin, request: Request, db: AsyncSession = Depen
     )
 
     # 获取用户许可证信息
-    from ..models import License
     license_result = await db.execute(
         select(License).filter(License.user_id == user.id)
     )
@@ -330,6 +340,7 @@ async def login(user_data: UserLogin, request: Request, db: AsyncSession = Depen
             # 需要更新is_valid，此时加锁防止并发修改
             license_result = await db.execute(
                 select(License).filter(License.user_id == user.id).with_for_update()
+                .execution_options(populate_existing=True)
             )
             license_obj = license_result.scalar_one_or_none()
             # 双重检查：加锁后再次确认状态
@@ -385,13 +396,21 @@ async def token_renew(request: Request, db: AsyncSession = Depends(get_db)):
     user = result.scalar_one_or_none()
     if not user or not user.is_active:
         raise HTTPException(status_code=403, detail="账户不可用")
+
+    # 密码修改后，旧 token 不允许再续期（与 get_current_user 保持一致）
+    if user.password_changed_at:
+        token_issued = (exp or 0) - settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        pw_changed = user.password_changed_at
+        if pw_changed.tzinfo is None:
+            pw_changed = pw_changed.replace(tzinfo=timezone.utc)
+        if token_issued < pw_changed.timestamp() - 1:
+            raise HTTPException(status_code=401, detail="密码已修改，请重新登录")
     
     from ..auth import create_access_token
     new_token = create_access_token(
         data={"user_id": user.id, "username": user.username}
     )
     
-    from ..models import License
     license_result = await db.execute(
         select(License).filter(License.user_id == user.id)
     )
@@ -404,6 +423,7 @@ async def token_renew(request: Request, db: AsyncSession = Depends(get_db)):
             # 需要更新is_valid，此时加锁防止并发修改
             license_result = await db.execute(
                 select(License).filter(License.user_id == user.id).with_for_update()
+                .execution_options(populate_existing=True)
             )
             license_obj = license_result.scalar_one_or_none()
             if license_obj and is_license_expired(license_obj) and license_obj.is_valid:
@@ -440,7 +460,7 @@ async def change_password(
     
     # 验证新密码强度
     try:
-        UserRegister.validate_password_strength.__func__(None, new_password)
+        _validate_password_strength(new_password)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     
@@ -452,6 +472,7 @@ async def change_password(
 
     # 密码修改成功后清除该用户的登录失败记录
     clear_login_failures(current_user.username)
+    clear_login_failures(f"admin:{current_user.username}")
 
     # 生成新token，防止修改密码后登录过期
     new_token = create_access_token(data={"user_id": current_user.id, "username": current_user.username})

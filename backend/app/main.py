@@ -44,20 +44,30 @@ class JSONFormatter(logging.Formatter):
         return json.dumps(log_data, ensure_ascii=False)
 
 
-_TRUSTED_PROXY_COUNT = 1
+_TRUSTED_PROXY_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 
 def _get_real_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        parts = [p.strip() for p in forwarded.split(",")]
-        if len(parts) > _TRUSTED_PROXY_COUNT:
-            return parts[-(_TRUSTED_PROXY_COUNT + 1)]
-        return parts[0]
+    """获取真实客户端IP（仅当直连方是本机 Nginx 时才信任代理头）
+
+    docker-compose 将 8000 端口绑定在 127.0.0.1，Nginx 与 API 同机部署，
+    nginx.conf 使用 `proxy_set_header X-Real-IP $remote_addr;` 覆盖写入。
+    若请求来自非回环地址（绕过 Nginx 直连），则完全忽略代理头，直接取 socket IP，
+    避免攻击者伪造 X-Real-IP / X-Forwarded-For 绕过限流与回调白名单。
+    """
+    peer = request.client.host if request.client else "unknown"
+    if peer not in _TRUSTED_PROXY_HOSTS:
+        return peer
     real_ip = request.headers.get("X-Real-IP")
     if real_ip:
         return real_ip.strip()
-    return request.client.host if request.client else "unknown"
+    forwarded = request.headers.get("X-Forwarded-For")
+    if forwarded:
+        parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        if parts:
+            # 取最后一个（由受信任的 Nginx 追加），而非客户端可伪造的前段
+            return parts[-1]
+    return peer
 
 
 def setup_logging():
@@ -192,6 +202,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
 
 
 MAX_REQUEST_BODY_SIZE = 10 * 1024 * 1024
+PATCH_UPLOAD_MAX_SIZE = 210 * 1024 * 1024  # 与 upload_patch 的 200MB 文件上限匹配
 
 
 _cleanup_task = None
@@ -298,8 +309,17 @@ async def verify_csrf(request: Request, call_next):
 async def limit_request_body(request: Request, call_next):
     if request.method in ("POST", "PUT", "PATCH"):
         content_length = request.headers.get("content-length")
-        if content_length and int(content_length) > MAX_REQUEST_BODY_SIZE:
-            return JSONResponse(status_code=413, content={"detail": "请求体过大"})
+        if content_length:
+            try:
+                limit = (
+                    PATCH_UPLOAD_MAX_SIZE
+                    if request.url.path == "/api/admin/versions/upload-patch"
+                    else MAX_REQUEST_BODY_SIZE
+                )
+                if int(content_length) > limit:
+                    return JSONResponse(status_code=413, content={"detail": "请求体过大"})
+            except ValueError:
+                return JSONResponse(status_code=400, content={"detail": "无效的 Content-Length"})
     return await call_next(request)
 
 
@@ -310,10 +330,26 @@ app.include_router(user.router)
 app.include_router(version.router)
 app.include_router(admin.router)
 
-# 静态文件服务：提供补丁包下载
+# P0: 静态文件服务仅暴露 patches/*.zip，禁止任何脚本/模板/密钥被下载，
+# 并强制 attachment 下载 + nosniff，防止浏览器内联执行。
+import re as _re
+
+
+class PatchStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        # Windows 下 StaticFiles.get_path 使用 os.path.normpath，分隔符可能是反斜杠
+        normalized = path.replace("\\", "/").lstrip("/")
+        if ".." in normalized or not _re.fullmatch(r"patches/[A-Za-z0-9._-]+\.zip", normalized):
+            raise HTTPException(status_code=404, detail="Not Found")
+        response = await super().get_response(path, scope)
+        response.headers["Content-Disposition"] = f'attachment; filename="{Path(normalized).name}"'
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+
 _static_dir = Path(__file__).parent / "static" / "patches"
 _static_dir.mkdir(parents=True, exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(_static_dir.parent)), name="static")
+app.mount("/static", PatchStaticFiles(directory=str(_static_dir.parent)), name="static")
 
 
 @app.get("/health")
@@ -372,13 +408,11 @@ async def admin_login(request: Request, db=Depends(get_db)):
     from sqlalchemy import select
     from .models import User
     user = (await db.execute(select(User).where(User.username == username))).scalar_one_or_none()
-    # 管理员跳过登录限流
-    if not user or not user.is_admin:
-        if not check_login_rate_limit(f"admin:{username}"):
-            raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
+    # 所有账号（含管理员）统一执行登录限流与失败记录，防止暴力破解
+    if not check_login_rate_limit(f"admin:{username}"):
+        raise HTTPException(status_code=429, detail="请求过于频繁,请稍后再试")
     if not user or not verify_password(password, user.hashed_password):
-        if user and not user.is_admin:
-            record_login_failure(f"admin:{username}")
+        record_login_failure(f"admin:{username}")
         raise HTTPException(status_code=401, detail="用户名或密码错误")
     if not user.is_admin:
         raise HTTPException(status_code=403, detail="需要管理员权限")
@@ -387,7 +421,7 @@ async def admin_login(request: Request, db=Depends(get_db)):
     clear_login_failures(f"admin:{username}")
     # 记录管理员登录审计日志
     from .models import AuditLog
-    client_ip = request.headers.get("X-Forwarded-For", request.client.host if request.client else "unknown")
+    client_ip = _get_real_ip(request)
     audit_log = AuditLog(
         operator_id=user.id,
         operator_name=user.username,

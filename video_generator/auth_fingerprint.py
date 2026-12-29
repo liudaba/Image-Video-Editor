@@ -4,12 +4,12 @@
 生成唯一的机器指纹用于许可证绑定验证。
 综合多种硬件特征生成稳定的指纹标识。
 """
+from video_generator.diagnostics import log_swallowed
 
 import hashlib
 import logging
 import platform
 import os
-import struct
 import subprocess
 
 # Windows 下隐藏子进程的控制台窗口，防止蓝色命令框闪烁
@@ -32,30 +32,30 @@ def _run_wmic(command: str, field: str) -> str:
             try:
                 result = subprocess.run(
                     ["wmic", command],
-                    capture_output=True, text=True, timeout=5,
+                    capture_output=True, timeout=5,
                     creationflags=_SUBPROCESS_FLAGS, **_SUBPROCESS_TEXT_KWARGS
                 )
                 if result.returncode == 0:
                     lines = [l.strip() for l in result.stdout.strip().split("\n") if l.strip()]
                     if len(lines) > 1:
                         return lines[1].strip()
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                pass
+            except (FileNotFoundError, subprocess.TimeoutExpired) as _diag_exc:
+                log_swallowed("auth_fingerprint:_run_wmic", _diag_exc, "warning")
 
             # wmic 不可用时，回退到 PowerShell（兼容 Windows 11 23H2+）
             try:
                 ps_cmd = f"(Get-CimInstance -ClassName {field} | Select-Object -First 1).{command.split()[-1]}"
                 result = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", ps_cmd],
-                    capture_output=True, text=True, timeout=10,
+                    capture_output=True, timeout=10,
                     creationflags=_SUBPROCESS_FLAGS, **_SUBPROCESS_TEXT_KWARGS
                 )
                 if result.returncode == 0 and result.stdout.strip():
                     return result.stdout.strip()
-            except (FileNotFoundError, subprocess.TimeoutExpired):
-                pass
-    except Exception:
-        pass
+            except (FileNotFoundError, subprocess.TimeoutExpired) as _diag_exc:
+                log_swallowed("auth_fingerprint:_run_wmic", _diag_exc, "warning")
+    except Exception as _diag_exc:
+        log_swallowed("auth_fingerprint:_run_wmic", _diag_exc, "warning")
     return ""
 
 
@@ -74,8 +74,8 @@ def _get_mac_address() -> str:
         if mac & 0x010000000000:
             return ""
         return f"{mac:012x}"
-    except Exception:
-        pass
+    except Exception as _diag_exc:
+        log_swallowed("auth_fingerprint:_get_mac_address", _diag_exc, "warning")
     return ""
 
 

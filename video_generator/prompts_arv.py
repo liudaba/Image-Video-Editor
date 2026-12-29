@@ -321,7 +321,11 @@ class ARVPromptTemplates:
                 parts.append(core_theme)
             if model_type == 'flux':
                 sentence = 'A scene with ' + ', and '.join(p.strip() for p in parts if p.strip())
-                sentence = sentence.rstrip(', and ')
+                # P3: 不能用 rstrip(', and ')（字符集剥离会误删句尾正常字符）
+                for _suffix in (', and ', ' and ', ', '):
+                    if sentence.endswith(_suffix):
+                        sentence = sentence[:-len(_suffix)]
+                        break
             else:
                 sentence = '. '.join(p.strip().capitalize() for p in parts if p.strip())
             if sentence and not sentence[0].isupper():
@@ -408,8 +412,3 @@ class ARVPromptTemplates:
         return "documentary"
 
 
-def quick_generate_arv_prompt(dubbing_text: str, content_type: str = "general",
-                             core_theme: str = "", visual_tone: str = "",
-                             model_type: str = "sd15", user_styles: list = None) -> str:
-    return ARVPromptTemplates.generate_prompt(dubbing_text, content_type, core_theme,
-                                              visual_tone, model_type, user_styles)

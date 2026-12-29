@@ -9,6 +9,7 @@
 - 导出 LicenseManager 类和验证密钥获取函数
 - 隔离 UI 层与底层实现
 """
+from video_generator.diagnostics import log_swallowed
 
 from .license_manager import LicenseManager
 
@@ -36,8 +37,8 @@ def _get_verify_secret() -> str:
         try:
             with open(pubkey_path, "r", encoding="utf-8") as f:
                 return f.read().strip()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_core:_get_verify_secret", _diag_exc, "warning")
 
     # 其次检查 HMAC 验证密钥
     verify_key_path = os.path.join(app_dir, ".license_verify_key")
@@ -45,8 +46,8 @@ def _get_verify_secret() -> str:
         try:
             with open(verify_key_path, "r", encoding="utf-8") as f:
                 return f.read().strip()
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("auth_core:_get_verify_secret", _diag_exc, "warning")
 
     return ""
 

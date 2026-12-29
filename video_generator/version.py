@@ -7,17 +7,27 @@
 
 import json
 import logging
+import os
 import sys
+from datetime import datetime
 from pathlib import Path
 
 logger = logging.getLogger("version")
 
-__version__ = "1.0.20"
+# P3.3: 版本号与构建号支持构建时注入，不再手工维护
+__version__ = os.environ.get("VIDEOGEN_VERSION", "").strip() or "1.0.22"
 __app_name__ = "短视频生成器"
 __app_name_en__ = "VideoGen"
-__build_number__ = 202606300001
 
-VERSION_TUPLE = tuple(int(x) for x in __version__.split("."))
+
+def _compute_build_number() -> int:
+    injected = os.environ.get("VIDEOGEN_BUILD_NUMBER", "").strip()
+    if injected.isdigit():
+        return int(injected)
+    return int(datetime.now().strftime("%Y%m%d%H%M"))
+
+
+__build_number__ = _compute_build_number()
 
 # 运行时版本文件路径（补丁更新写入此文件）
 # 便携版（内嵌Python模式）：version.json 在应用根目录（run.py同级）
@@ -58,27 +68,16 @@ def get_version() -> str:
     return __version__
 
 
-def get_version_info() -> dict:
-    return {
-        "version": get_version(),
-        "app_name": __app_name__,
-        "app_name_en": __app_name_en__,
-        "build_number": __build_number__,
-    }
+def get_build_number() -> int:
+    """获取构建号：优先 version.json（补丁更新注入），其次构建环境变量，最后构建时间戳"""
+    try:
+        if _VERSION_JSON_PATH.exists():
+            data = json.loads(_VERSION_JSON_PATH.read_text(encoding="utf-8"))
+            bn = data.get("build_number")
+            if bn is not None and str(bn).isdigit():
+                return int(bn)
+    except Exception as e:
+        logger.debug(f"Failed to read build_number from version.json: {e}")
+    return __build_number__
 
 
-def compare_versions(v1: str, v2: str) -> int:
-    """比较两个版本号，返回 1(v1>v2) / 0(相等) / -1(v1<v2)"""
-    try:
-        t1 = tuple(int(x) for x in v1.split("."))
-    except (ValueError, AttributeError):
-        t1 = (0, 0, 0)
-    try:
-        t2 = tuple(int(x) for x in v2.split("."))
-    except (ValueError, AttributeError):
-        t2 = (0, 0, 0)
-    if t1 > t2:
-        return 1
-    elif t1 < t2:
-        return -1
-    return 0

@@ -1,5 +1,5 @@
 from pydantic_settings import BaseSettings
-from typing import List, Optional
+from typing import List
 import os
 import sys
 
@@ -23,10 +23,15 @@ class Settings(BaseSettings):
     ALIPAY_NOTIFY_URL: str = ""
 
     WECHAT_MCH_ID: str = ""
+    WECHAT_APP_ID: str = ""
     WECHAT_API_KEY: str = ""
     WECHAT_CERT_PATH: str = ""
+    WECHAT_CERT_SERIAL_NO: str = ""
     WECHAT_KEY_PATH: str = ""
     WECHAT_NOTIFY_URL: str = ""
+    # 微信支付 V3 回调验签所需的微信支付平台证书（PEM）与序列号
+    WECHAT_PLATFORM_CERT_PATH: str = ""
+    WECHAT_PLATFORM_CERT_SERIAL_NO: str = ""
 
     SITE_BASE_URL: str = ""
 
@@ -47,6 +52,9 @@ class Settings(BaseSettings):
 
     LOG_LEVEL: str = "INFO"
     LOG_FILE: str = "logs/videogen.log"
+    # P2.3: 单条 SQL 最长执行时间与慢查询告警阈值
+    DB_STATEMENT_TIMEOUT_MS: int = 30000
+    SLOW_QUERY_THRESHOLD_MS: int = 500
     LOG_FILE_MAX_BYTES: int = 50 * 1024 * 1024
     LOG_FILE_BACKUP_COUNT: int = 5
 
@@ -92,9 +100,30 @@ def check_production_safety():
             unsafe.append(key)
     if not settings.ADMIN_PASSWORD:
         unsafe.append("ADMIN_PASSWORD")
+
+    # P0: 微信支付 V3 回调验签依赖平台证书 + API v3 密钥（32 位）+ 证书序列号，
+    # 缺失时回调会 fail-closed 拒绝，导致用户付款后无法到账授权，必须在启动阶段暴露。
+    wechat_issues = []
+    if settings.WECHAT_MCH_ID:
+        if not settings.WECHAT_API_KEY or len(settings.WECHAT_API_KEY) != 32:
+            wechat_issues.append("WECHAT_API_KEY 必须为 32 位 API v3 密钥")
+        if not settings.WECHAT_PLATFORM_CERT_PATH or not os.path.isfile(settings.WECHAT_PLATFORM_CERT_PATH):
+            wechat_issues.append("WECHAT_PLATFORM_CERT_PATH 必须指向有效的微信支付平台证书 PEM 文件")
+        if not settings.WECHAT_PLATFORM_CERT_SERIAL_NO:
+            wechat_issues.append("WECHAT_PLATFORM_CERT_SERIAL_NO 必须配置平台证书序列号")
+
+    env_name = os.environ.get("VIDEOGEN_ENV", "").lower()
+    production = env_name == "production"
+
+    if wechat_issues:
+        msg = "微信支付 V3 配置不完整: " + "; ".join(wechat_issues)
+        if production:
+            print(f"CRITICAL: {msg}")
+            sys.exit(1)
+        print(f"警告: {msg}（微信 V3 回调将 fail-closed 拒绝，不会误发授权）")
+
     if unsafe:
-        env_name = os.environ.get("VIDEOGEN_ENV", "").lower()
-        if env_name == "production":
+        if production:
             print(f"CRITICAL: 不安全的配置: {', '.join(unsafe)}")
             print("生产环境必须在 .env 文件中设置上述配置项")
             sys.exit(1)

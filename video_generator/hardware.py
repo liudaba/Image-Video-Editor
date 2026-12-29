@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """硬件加速视频渲染器 - 统一FFmpeg渲染与GPU编码器检测"""
+from video_generator.diagnostics import log_swallowed
 
 import subprocess
 import os
@@ -34,8 +35,8 @@ def _get_ffmpeg_bin():
         if ffmpeg_dir:
             exe_name = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
             return os.path.join(ffmpeg_dir, exe_name)
-    except Exception:
-        pass
+    except Exception as _diag_exc:
+        log_swallowed("hardware:_get_ffmpeg_bin", _diag_exc, "warning")
     return 'ffmpeg'
 
 
@@ -55,8 +56,8 @@ def _get_ffprobe_bin():
         if ffmpeg_dir:
             probe_name = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
             return os.path.join(ffmpeg_dir, probe_name)
-    except Exception:
-        pass
+    except Exception as _diag_exc:
+        log_swallowed("hardware:_get_ffprobe_bin", _diag_exc, "warning")
     return 'ffprobe'
 
 
@@ -217,11 +218,11 @@ class HardwareAcceleratedRenderer:
                 'global_quality': 20
             }
         elif self.has_amf:
+            # h264_amf 不支持 -preset / 数值 quality，使用合法的 -quality 与 -rc 取值
             return {
                 'vcodec': 'h264_amf',
-                'preset': 'quality',
-                'rc': 'vbr',
-                'quality': 20
+                'quality': 'quality',
+                'rc': 'vbr_latency'
             }
         else:
             return {
@@ -259,8 +260,8 @@ class HardwareAcceleratedRenderer:
                     self._render_process.wait(timeout=3)
                 except subprocess.TimeoutExpired:
                     self._render_process.kill()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("hardware:HardwareAcceleratedRenderer.cancel_render", _diag_exc, "debug")
         # 终止所有并行渲染子进程
         for proc in self._render_processes:
             if proc.poll() is None:
@@ -270,8 +271,8 @@ class HardwareAcceleratedRenderer:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("hardware:HardwareAcceleratedRenderer.cancel_render", _diag_exc, "debug")
 
     def render(self, image_files, audio_file, output_file, fps=30,
                transition_type="hard_cut", progress_callback=None,
@@ -319,11 +320,12 @@ class HardwareAcceleratedRenderer:
                 encoder_config, audio_duration, shot_durations,
                 num_segments, progress_callback, log_callback
             )
+            if self._cancel_requested:
+                return False
             if success:
                 return True
             if log_callback:
                 log_callback("⚠️ 并行编码失败，回退到单进程渲染...")
-            self._cancel_requested = False
 
         return self._render_single(
             image_files, audio_file, output_file, fps,
@@ -373,16 +375,16 @@ class HardwareAcceleratedRenderer:
                 if self._cancel_requested:
                     try:
                         self._render_process.terminate()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("hardware:HardwareAcceleratedRenderer._render_single", _diag_exc, "debug")
                     # 确保子进程彻底退出，避免残留 ffmpeg 占用文件锁导致输出文件无法移动
                     try:
                         self._render_process.wait(timeout=5)
                     except subprocess.TimeoutExpired:
                         try:
                             self._render_process.kill()
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("hardware:HardwareAcceleratedRenderer._render_single", _diag_exc, "debug")
                     if log_callback:
                         log_callback("⚠️ 渲染已取消")
                     return False
@@ -433,8 +435,8 @@ class HardwareAcceleratedRenderer:
                             except TypeError:
                                 try:
                                     progress_callback(progress)
-                                except Exception:
-                                    pass
+                                except Exception as _diag_exc:
+                                    log_swallowed("hardware:HardwareAcceleratedRenderer._render_single", _diag_exc, "debug")
 
                     if log_callback and (now - last_log_time >= 5.0) and progress > 1.0:
                         last_log_time = now
@@ -454,17 +456,23 @@ class HardwareAcceleratedRenderer:
                         log_callback(" ".join(log_parts))
 
             # 等待进程退出；超时则强制终止，避免阻塞 UI
+            return_code = -1
             try:
-                self._render_process.wait(timeout=60)
+                return_code = self._render_process.wait(timeout=60)
             except subprocess.TimeoutExpired:
                 try:
                     self._render_process.kill()
-                    self._render_process.wait(timeout=5)
-                except Exception:
-                    pass
+                    return_code = self._render_process.wait(timeout=5)
+                except Exception as _diag_exc:
+                    log_swallowed("hardware:HardwareAcceleratedRenderer._render_single", _diag_exc, "debug")
             self._render_process = None
 
             if self._cancel_requested:
+                return False
+
+            if return_code != 0:
+                if log_callback:
+                    log_callback(f"❌ 视频渲染失败 (FFmpeg退出码:{return_code})")
                 return False
 
             if os.path.exists(output_file):
@@ -483,8 +491,8 @@ class HardwareAcceleratedRenderer:
                     except TypeError:
                         try:
                             progress_callback(100.0)
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("hardware:HardwareAcceleratedRenderer._render_single", _diag_exc, "debug")
                 if log_callback:
                     log_callback(f"✅ 视频渲染完成 (耗时{elapsed:.1f}s, 文件{size_mb:.1f}MB)")
                 return True
@@ -613,8 +621,8 @@ class HardwareAcceleratedRenderer:
                     for proc in processes:
                         try:
                             proc.terminate()
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
                     if log_callback:
                         log_callback("⚠️ 渲染已取消")
                     return False
@@ -637,8 +645,10 @@ class HardwareAcceleratedRenderer:
                                 minutes = int(match.group(2))
                                 seconds = float(match.group(3))
                                 progress_data[i]['current_time'] = hours * 3600 + minutes * 60 + seconds
-                    except Exception:
-                        pass  # 队列为空，正常
+                    except queue.Empty:
+                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
 
                     return_code = proc.poll()
                     if return_code is not None:
@@ -654,8 +664,10 @@ class HardwareAcceleratedRenderer:
                                     minutes = int(match.group(2))
                                     seconds = float(match.group(3))
                                     progress_data[i]['current_time'] = hours * 3600 + minutes * 60 + seconds
-                        except Exception:
+                        except queue.Empty:
                             pass
+                        except Exception as _diag_exc:
+                            log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
 
                         progress_data[i]['done'] = True
                         if return_code != 0:
@@ -664,8 +676,8 @@ class HardwareAcceleratedRenderer:
                             for p in processes:
                                 try:
                                     p.terminate()
-                                except Exception:
-                                    pass
+                                except Exception as _diag_exc:
+                                    log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
                             return False
                         continue
 
@@ -700,8 +712,8 @@ class HardwareAcceleratedRenderer:
                         except TypeError:
                             try:
                                 progress_callback(progress)
-                            except Exception:
-                                pass
+                            except Exception as _diag_exc:
+                                log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
 
                 if log_callback and (now - last_log_time >= 5.0) and progress > 1.0:
                     last_log_time = now
@@ -721,8 +733,8 @@ class HardwareAcceleratedRenderer:
                     try:
                         proc.kill()
                         proc.wait(timeout=5)
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
 
             if self._cancel_requested:
                 return False
@@ -772,8 +784,8 @@ class HardwareAcceleratedRenderer:
                     except TypeError:
                         try:
                             progress_callback(100.0)
-                        except Exception:
-                            pass
+                        except Exception as _diag_exc:
+                            log_swallowed("hardware:HardwareAcceleratedRenderer._render_parallel", _diag_exc, "debug")
                 if log_callback:
                     log_callback(f"✅ 并行渲染完成 (耗时{elapsed:.1f}s, 文件{size_mb:.1f}MB, {len(processes)}路并行)")
                 return True

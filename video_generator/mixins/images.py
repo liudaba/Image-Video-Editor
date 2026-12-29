@@ -1,4 +1,5 @@
 """Image generation mixin - SD API pipeline with prefetch."""
+from video_generator.diagnostics import log_swallowed
 import os
 import json
 import time
@@ -7,7 +8,7 @@ import hashlib
 import queue
 import base64
 import requests
-import tkinter as tk
+from tkinter import messagebox
 
 from video_generator.mixins.logging import safe_print_exc
 
@@ -47,6 +48,15 @@ class ImagesMixin:
         except _q.Full:
             return False
 
+    def _sleep_interruptible(self, seconds):
+        """可被取消打断的等待，返回 False 表示期间任务被取消"""
+        deadline = time.time() + max(0, seconds)
+        while time.time() < deadline:
+            if not self.task_running:
+                return False
+            time.sleep(min(0.5, max(0.0, deadline - time.time())))
+        return True
+
     def _run_image_saver(self, save_queue):
         """独立IO线程: 解码base64并保存图片到磁盘"""
         from PIL import Image
@@ -61,32 +71,47 @@ class ImagesMixin:
             if item is None:
                 save_queue.task_done()
                 break
+            tmp_path = None
             try:
                 _, save_path, b64_data = item
                 img_bytes = base64.b64decode(b64_data)
+                tmp_path = f"{save_path}.tmp"
                 with Image.open(BytesIO(img_bytes)) as image:
-                    image.save(save_path)
+                    fmt = image.format or "PNG"
+                    image.save(tmp_path, format=fmt)
+                os.replace(tmp_path, save_path)
+                tmp_path = None
             except Exception as e:
                 self._log_exception(f"   ⚠️ 图片保存失败: {os.path.basename(save_path) if save_path else '未知'}", e)
             finally:
+                if tmp_path:
+                    try:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+                    except OSError:
+                        pass
                 save_queue.task_done()
 
     def _consume_image_results(self, result_queue, save_queue, total_tasks, saver_thread=None, producer_thread=None):
         """公共消费者逻辑：从 result_queue 取结果，更新进度，统计计数"""
         generated_count = 0
-        failed_count = 0
         cached_count = 0
+        failed_count = 0
         batch_start_time = time.time()
         received = 0
         task_cancelled = False
 
         while received < total_tasks:
             try:
-                item = result_queue.get(timeout=30)
+                item = result_queue.get(timeout=1)
             except queue.Empty:
                 if not self.task_running:
                     task_cancelled = True
                     self.log("❌ 任务已被取消")
+                    break
+                # producer 已退出且队列为空：说明异常终止，避免无限等待
+                if producer_thread is not None and not producer_thread.is_alive() and result_queue.empty():
+                    self.log("⚠️ 图像生成线程已异常结束，停止等待剩余结果")
                     break
                 continue
             if item is None:
@@ -112,14 +137,16 @@ class ImagesMixin:
             if result_type == "cached":
                 cached_count += 1
                 img_path = item[5]
-                save_queue.put((idx, img_path, item[2]), timeout=30)
+                if not self._safe_result_put(save_queue, (idx, img_path, item[2])):
+                    self.log("   ⚠️ 图片保存队列阻塞，已跳过保存")
                 self.log(f"   ✅ 缓存命中")
 
             elif result_type == "generated":
                 generated_count += 1
                 req_time = item[4]
                 img_path = item[5]
-                save_queue.put((idx, img_path, item[2]), timeout=30)
+                if not self._safe_result_put(save_queue, (idx, img_path, item[2])):
+                    self.log("   ⚠️ 图片保存队列阻塞，已跳过保存")
                 self.log(f"   ✅ 完成 (耗时 {req_time:.1f}s)")
 
             elif result_type == "connection_error":
@@ -145,6 +172,8 @@ class ImagesMixin:
         if generated_count + cached_count > 0 and not task_cancelled:
             self.state_manager['images']['generated'] = True
         self.state_manager['images']['count'] = generated_count + cached_count
+        if failed_count > 0:
+            self.log(f"⚠️ 本次共 {failed_count} 张图像生成失败")
 
         return task_cancelled, saver_thread, producer_thread
 
@@ -176,11 +205,11 @@ class ImagesMixin:
                         if hasattr(self, 'sd_api_status_label'):
                             self.sd_api_status_label.config(foreground="green")
                     if hasattr(self, 'root') and self.root:
-                        self.root.after(0, update_ui)
+                        self.ui_call(update_ui)
                 
                 # 更新模型下拉菜单
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, self._update_model_dropdown)
+                    self.ui_call(self._update_model_dropdown)
                 
                 return True
             else:
@@ -198,7 +227,7 @@ class ImagesMixin:
                         if hasattr(self, 'sd_api_status_label'):
                             self.sd_api_status_label.config(foreground="red")
                     if hasattr(self, 'root') and self.root:
-                        self.root.after(0, update_ui)
+                        self.ui_call(update_ui)
                 return False
         except Exception as e:
             if not silent:
@@ -215,7 +244,7 @@ class ImagesMixin:
                     if hasattr(self, 'sd_api_status_label'):
                         self.sd_api_status_label.config(foreground="red")
                 if hasattr(self, 'root') and self.root:
-                    self.root.after(0, update_ui)
+                    self.ui_call(update_ui)
             return False
     
 
@@ -241,7 +270,7 @@ class ImagesMixin:
                         model_names.append(model_name)
                 return model_names
         except Exception as e:
-            pass  # 静默失败，使用默认列表
+            log_swallowed("images:ImagesMixin._get_sd_models_from_api", e, "warning")
         return []
     
 
@@ -266,7 +295,10 @@ class ImagesMixin:
 
             if cloud_image_enabled:
                 self._generate_images_cloud()
-                # 云端生图全部失败时，尝试回退本地SD
+                # 云端生图全部失败时，尝试回退本地SD；任务已取消时不回退
+                if not self.task_running or self.task_cancelled:
+                    self.log("❌ 任务已被取消")
+                    return
                 if not self.state_manager.get('images', {}).get('generated', False):
                     self.log("⚠️ 云端生图全部失败，尝试回退到本地SD...")
                     try:
@@ -288,15 +320,15 @@ class ImagesMixin:
             try:
                 import gc
                 gc.collect()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin.generate_images", _diag_exc, "debug")
             try:
                 import torch
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                     torch.cuda.empty_cache()
-            except ImportError:
-                pass
+            except ImportError as _diag_exc:
+                log_swallowed("images:ImagesMixin.generate_images", _diag_exc, "debug")
 
     def _generate_images_cloud(self):
         """云端生图流程"""
@@ -318,8 +350,8 @@ class ImagesMixin:
         except ImportError:
             try:
                 self._unload_ollama_models(log_prefix="   ☁️ ")
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_cloud", _diag_exc, "debug")
 
         if not self.shots_data:
             shots_file = os.path.join(self.output_dir, "shots_data.json")
@@ -427,19 +459,19 @@ class ImagesMixin:
                 if not self.task_running:
                     try:
                         result_queue.put((idx, None, None, "cancelled"), timeout=5)
-                    except queue.Full:
-                        pass
+                    except queue.Full as _diag_exc:
+                        log_swallowed("images:ImagesMixin._generate_images_cloud.cloud_producer", _diag_exc, "warning")
                     break
                 if not self.pause_event.is_set():
                     self.pause_event.wait(timeout=5)
                     if not self.pause_event.is_set() and not self.task_running:
                         try:
                             result_queue.put((idx, None, None, "cancelled"), timeout=5)
-                        except queue.Full:
-                            pass
+                        except queue.Full as _diag_exc:
+                            log_swallowed("images:ImagesMixin._generate_images_cloud.cloud_producer", _diag_exc, "warning")
                         break
 
-                ck = hashlib.md5(f"{prompt}_{neg or ''}_{width}_{height}_{cloud_model}".encode()).hexdigest()
+                ck = hashlib.md5(f"cloud|{cloud_config.get('provider', '')}|{cloud_model}|{width}x{height}|{prompt}|{neg or ''}".encode()).hexdigest()
                 cached = image_cache.get(ck)
                 if cached:
                     self._safe_result_put(result_queue, (idx, ck, cached, "cached", 0.0, img_path))
@@ -471,36 +503,50 @@ class ImagesMixin:
                         else:
                             if retry < max_retries - 1:
                                 self.log(f"   ⚠️ 第{retry+1}次生成失败，{retry_delay}秒后重试...")
-                                time.sleep(retry_delay)
+                                if not self._sleep_interruptible(retry_delay):
+                                    self._safe_result_put(result_queue, (idx, None, None, "cancelled"), max_total_wait=5)
+                                    break
                             else:
                                 self._safe_result_put(result_queue, (idx, None, None, "failed"), max_total_wait=5)
                     except Exception as e:
                         if retry < max_retries - 1:
                             self._log_exception(f"   ⚠️ 云端生图异常，{retry_delay}秒后重试", e)
-                            time.sleep(retry_delay)
+                            if not self._sleep_interruptible(retry_delay):
+                                self._safe_result_put(result_queue, (idx, None, None, "cancelled"), max_total_wait=5)
+                                break
                         else:
                             self._safe_result_put(result_queue, (idx, None, None, "failed"), max_total_wait=5)
 
             # producer 结束信号必须可靠送达，否则消费者会阻塞在 get(timeout=30)
             self._safe_result_put(result_queue, None, max_total_wait=10)
 
-        producer_thread = threading.Thread(target=cloud_producer, daemon=True, name="Cloud-Image-Producer")
+        def _safe_producer(fn):
+            def _run():
+                try:
+                    fn()
+                except Exception as e:
+                    self._log_exception("   ⚠️ 生图生产者线程异常", e)
+                finally:
+                    self._safe_result_put(result_queue, None, max_total_wait=10)
+            return _run
+
+        producer_thread = threading.Thread(target=_safe_producer(cloud_producer), daemon=True, name="Cloud-Image-Producer")
         producer_thread.start()
 
         task_cancelled, _, _ = self._consume_image_results(result_queue, save_queue, len(tasks), saver_thread=saver_thread, producer_thread=producer_thread)
 
         try:
             save_queue.put(None, timeout=5)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("images:ImagesMixin._generate_images_cloud", _diag_exc, "warning")
         try:
             saver_thread.join(timeout=10)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("images:ImagesMixin._generate_images_cloud", _diag_exc, "warning")
         try:
             producer_thread.join(timeout=5)
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("images:ImagesMixin._generate_images_cloud", _diag_exc, "warning")
 
     def _generate_images_local(self):
         """本地SD生图流程（原有逻辑）"""
@@ -600,8 +646,9 @@ class ImagesMixin:
         self.log(f"   图像尺寸: {width} × {height} 像素")
         self.log(f"   用户选择模型: {selected_model}")
 
-        # 根据制图模型获取最优参数配置
-        model_profile = get_model_profile(selected_model)
+        # 根据实际使用的制图模型获取最优参数配置（"使用当前模型"时按SD当前实际模型匹配）
+        profile_model = current_sd_model if selected_model in ("", "使用当前模型") else selected_model
+        model_profile = get_model_profile(profile_model)
         gen_params = model_profile["params"]
         needs_negative = model_profile["needs_negative"]
         use_vae = model_profile.get("use_vae_override", False)
@@ -674,6 +721,7 @@ class ImagesMixin:
             self.log(f"   关键帧分镜: {_keyframe_count} 个（将使用增强采样参数）")
             
         # ========== 步骤3: 模型切换（如需要）==========
+        _switch_failed = False
         if selected_model and selected_model != "使用当前模型":
             _skip_switch = False
             try:
@@ -682,8 +730,8 @@ class ImagesMixin:
                 _clean_cur = current_sd_model.replace('.safetensors', '').replace('.ckpt', '')
                 if _clean_sel.lower() == _clean_cur.lower():
                     _skip_switch = True
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "warning")
 
             if _skip_switch:
                 self.log(f"✅ 当前模型已是目标模型，无需切换")
@@ -748,22 +796,28 @@ class ImagesMixin:
                                         self.log(f"   ✅ 切换成功: {current_sd_model}")
                                         model_loaded = True
                                         break
-                            except Exception:
-                                pass
+                            except Exception as _diag_exc:
+                                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "warning")
                             if wait_i % 5 == 4:
                                 self.log(f"   ⏳ 仍在加载模型... ({(wait_i+1)*2}秒)")
                         if not model_loaded:
-                            self.log(f"   ⚠️ 模型加载超时，继续使用当前模型")
+                            self.log(f"   ❌ 模型加载超时")
+                            _switch_failed = True
                     else:
                         self.log(f"   ❌ 切换失败 (HTTP {switch_response.status_code})")
-                        self.log(f"   继续使用: {current_sd_model}")
+                        _switch_failed = True
                 else:
                     self.log(f"   ❌ 未找到目标模型")
-                    self.log(f"   继续使用: {current_sd_model}")
+                    _switch_failed = True
                         
             except Exception as e:
                 self._log_exception("   ❌ 切换异常", e)
-                self.log(f"   继续使用: {current_sd_model}")
+                _switch_failed = True
+        if _switch_failed:
+            # 模型切换失败时终止本次生成，避免用错误的模型参数生成整批图片
+            self.log("❌ 模型切换失败，任务已终止（请检查SD中的目标模型或手动切换后重试）")
+            self.update_task_progress("模型切换失败")
+            return
             
         # ========== 最终配置确认 ==========
         self.log("")
@@ -773,6 +827,9 @@ class ImagesMixin:
         self.log("")
             
         # ========== 步骤4: 预取流水线生成图像 ==========
+        save_queue = None
+        saver_thread = None
+        producer_thread = None
         if tasks:
             self.log("")
             # Whisper 和 Ollama 已在方法开头释放，无需重复释放
@@ -796,8 +853,8 @@ class ImagesMixin:
                             if vram_self < 1.5:
                                 break
                     self.log(f"   📊 GPU 显存: {vram_self:.1f} GB (本进程) / {vram_total:.1f} GB (总显存)")
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "debug")
             self.log(f"🚀 开始生成 {len(tasks)} 张图像...")
             self.log(f"   模式: 预取流水线（SD生成与图片保存并行）")
             self.log("")
@@ -819,19 +876,25 @@ class ImagesMixin:
                     if not self.task_running:
                         try:
                             result_queue.put((idx, None, None, "cancelled"), timeout=5)
-                        except queue.Full:
-                            pass
+                        except queue.Full as _diag_exc:
+                            log_swallowed("images:ImagesMixin._generate_images_local.sd_producer", _diag_exc, "warning")
                         break
                     if not self.pause_event.is_set():
                         self.pause_event.wait(timeout=5)
                         if not self.pause_event.is_set() and not self.task_running:
                             try:
                                 result_queue.put((idx, None, None, "cancelled"), timeout=5)
-                            except queue.Full:
-                                pass
+                            except queue.Full as _diag_exc:
+                                log_swallowed("images:ImagesMixin._generate_images_local.sd_producer", _diag_exc, "warning")
                             break
 
-                    ck = hashlib.md5(f"{prompt}_{neg}_{width}_{height}_{current_sd_model}".encode()).hexdigest()
+                    _cache_params = json.dumps({
+                        "provider": "local", "model": current_sd_model, "w": width, "h": height,
+                        "steps": gen_params["steps"], "cfg": gen_params["cfg_scale"],
+                        "sampler": gen_params["sampler_name"], "scheduler": gen_params["scheduler"],
+                        "vae": vae_name if use_vae else "",
+                    }, sort_keys=True, ensure_ascii=False)
+                    ck = hashlib.md5(f"local|{sid}|{prompt}|{neg or ''}|{_cache_params}".encode()).hexdigest()
                     cached = image_cache.get(ck)
                     if cached:
                         self._safe_result_put(result_queue, (idx, ck, cached, "cached", 0.0, img_path))
@@ -842,7 +905,7 @@ class ImagesMixin:
                     for retry in range(max_retries):
                         if retry > 0:
                             _actual_delay = retry_delay * (2 ** (retry - 1))
-                            time.sleep(_actual_delay)
+                            self._sleep_interruptible(_actual_delay)
                         if not self.task_running:
                             self._safe_result_put(result_queue, (idx, None, None, "cancelled"), max_total_wait=5)
                             break
@@ -858,18 +921,14 @@ class ImagesMixin:
                                 "scheduler": gen_params["scheduler"],
                                 "seed": -1, "batch_size": 1,
                             }
-                            _shot_data = None
-                            for s in sorted_shots:
-                                if s.get('id') == sid:
-                                    _shot_data = s
-                                    break
+                            _shot_data = _shots_by_id.get(sid)
                             if _shot_data:
                                 _sw = _shot_data.get('semantic_weight', 0.5)
                                 _total_shots = len(sorted_shots)
                                 _sid = _shot_data.get('id', 0)
                                 _is_keyframe = _sw >= 2.0 or _sid == 0 or _sid == _total_shots - 1
                                 if _is_keyframe:
-                                    _model_type = detect_model_type(selected_model)
+                                    _model_type = detect_model_type(profile_model)
                                     if _model_type in (MODEL_TYPE_FLUX, MODEL_TYPE_SD3):
                                         request_payload["steps"] = min(gen_params["steps"] + 4, 35)
                                         request_payload["cfg_scale"] = min(gen_params["cfg_scale"] + 0.3, 6.0)
@@ -913,28 +972,43 @@ class ImagesMixin:
 
                     # 每张图生成后短暂间隔，让GPU散热，避免连续满载导致温度持续攀升
                     if self.task_running:
-                        time.sleep(2)
+                        self._sleep_interruptible(2)
 
                 # producer 结束信号必须可靠送达，否则消费者会阻塞在 get(timeout=30)
                 self._safe_result_put(result_queue, None, max_total_wait=10)
 
-            producer_thread = threading.Thread(target=sd_producer, daemon=True, name="SD-Producer")
+            _shots_by_id = {s.get('id'): s for s in sorted_shots}
+
+            def _safe_producer(fn):
+                def _run():
+                    try:
+                        fn()
+                    except Exception as e:
+                        self._log_exception("   ⚠️ 生图生产者线程异常", e)
+                    finally:
+                        self._safe_result_put(result_queue, None, max_total_wait=10)
+                return _run
+
+            producer_thread = threading.Thread(target=_safe_producer(sd_producer), daemon=True, name="SD-Producer")
             producer_thread.start()
 
             task_cancelled, _, _ = self._consume_image_results(result_queue, save_queue, len(tasks), saver_thread=saver_thread, producer_thread=producer_thread)
 
-        try:
-            save_queue.put(None, timeout=5)
-        except Exception:
-            pass
-        try:
-            saver_thread.join(timeout=10)
-        except Exception:
-            pass
-        try:
-            producer_thread.join(timeout=5)
-        except Exception:
-            pass
+        if save_queue is not None:
+            try:
+                save_queue.put(None, timeout=5)
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "warning")
+        if saver_thread is not None:
+            try:
+                saver_thread.join(timeout=10)
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "warning")
+        if producer_thread is not None:
+            try:
+                producer_thread.join(timeout=5)
+            except Exception as _diag_exc:
+                log_swallowed("images:ImagesMixin._generate_images_local", _diag_exc, "warning")
     
     # =======================================================================
     # 第十一部分：音视频导入与渲染 (行 9398-10278)

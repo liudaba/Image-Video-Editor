@@ -89,6 +89,8 @@ backups/
 .login_creds
 .env
 *.db
+*.db-shm
+*.db-wal
 *.pem
 license.json
 keys/

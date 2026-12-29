@@ -6,6 +6,7 @@
 
 此模块为客户端核心安全模块，由 PyArmor 混淆保护。
 """
+from video_generator.diagnostics import log_swallowed
 
 import json
 import os
@@ -45,8 +46,8 @@ def _get_connection() -> sqlite3.Connection:
             except sqlite3.Error:
                 try:
                     _db_connection.close()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("client_store:_get_connection", _diag_exc, "debug")
                 _db_connection = None
 
         db_path = _get_db_path()
@@ -207,11 +208,11 @@ def save_license_cache(license_data: dict):
             logger.warning("保存许可证缓存到数据库失败: %s", e)
 
 
-def load_license_cache() -> Optional[dict]:
-    """从本地缓存加载许可证数据
+def load_license_cache_with_meta():
+    """从本地缓存加载许可证数据及缓存时间
 
     Returns:
-        许可证数据字典，如果缓存不存在或校验失败则返回 None
+        (license_data, cached_at) 元组，缓存不存在或校验失败返回 None
     """
     _init_db()
     with _db_lock:
@@ -231,10 +232,22 @@ def load_license_cache() -> Optional[dict]:
                 clear_license_cache()
                 return None
 
-            return json.loads(data_str)
+            return json.loads(data_str), cached_at
         except Exception as e:
             logger.warning("从数据库加载许可证缓存失败: %s", e)
             return None
+
+
+def load_license_cache() -> Optional[dict]:
+    """从本地缓存加载许可证数据
+
+    Returns:
+        许可证数据字典，如果缓存不存在或校验失败则返回 None
+    """
+    result = load_license_cache_with_meta()
+    if result is None:
+        return None
+    return result[0]
 
 
 def clear_license_cache():

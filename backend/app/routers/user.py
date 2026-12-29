@@ -1,6 +1,7 @@
 import time
+from typing import Optional
 from datetime import datetime, timezone
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..database import get_db
@@ -60,7 +61,7 @@ async def heartbeat(
     # 只有需要更新数据库时才加锁，减少锁竞争
     if needs_update or is_valid:
         license_result = await db.execute(
-            select(License).filter(License.user_id == current_user.id).with_for_update()
+            select(License).filter(License.user_id == current_user.id).with_for_update().execution_options(populate_existing=True)
         )
         license_obj = license_result.scalar_one_or_none()
         if not license_obj:
@@ -126,7 +127,7 @@ async def heartbeat(
 
 @router.get("/license_status", response_model=LicenseStatusResponse, summary="获取许可证状态")
 async def get_license_status(
-    fingerprint: str = None,
+    fingerprint: Optional[str] = None,
     current_user=Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -147,7 +148,7 @@ async def get_license_status(
     if license_obj.is_valid and is_license_expired(license_obj):
         # 需要更新数据库，此时加锁防止并发修改
         result = await db.execute(
-            select(License).filter(License.user_id == current_user.id).with_for_update()
+            select(License).filter(License.user_id == current_user.id).with_for_update().execution_options(populate_existing=True)
         )
         license_obj = result.scalar_one_or_none()
         # 双重检查：加锁后再次确认状态
@@ -159,7 +160,7 @@ async def get_license_status(
     if license_obj.is_valid and not current_user.is_active:
         if not needs_update:
             result = await db.execute(
-                select(License).filter(License.user_id == current_user.id).with_for_update()
+                select(License).filter(License.user_id == current_user.id).with_for_update().execution_options(populate_existing=True)
             )
             license_obj = result.scalar_one_or_none()
             needs_update = True

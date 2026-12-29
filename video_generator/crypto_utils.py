@@ -7,7 +7,6 @@
 import base64
 import hashlib
 import hmac as _hmac
-import os
 import logging
 
 logger = logging.getLogger("crypto_utils")

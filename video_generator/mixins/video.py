@@ -1,20 +1,17 @@
 """Video rendering mixin - moviepy composition, animation effects."""
+from video_generator.diagnostics import log_swallowed
 import os
-import sys
 import json
 import time
 import gc
-import traceback
 import threading
 from video_generator.mixins.logging import safe_print_exc
 from video_generator.config import validate_image_size, Config
 from video_generator.config import get_http_session
 from video_generator.cache import prompt_cache, image_cache
-import subprocess
 import tempfile
 import shutil
 import numpy as np
-import tkinter as tk
 from tkinter import messagebox
 from concurrent.futures import ThreadPoolExecutor
 
@@ -51,7 +48,7 @@ class VideoMixin:
             return False
         
         try:
-            from moviepy import VideoFileClip, AudioFileClip, ImageClip, concatenate_videoclips, CompositeVideoClip, ColorClip, vfx
+            from moviepy import AudioFileClip, ImageClip, CompositeVideoClip, ColorClip, vfx
             
             # 步骤1: 准备阶段
             self.update_task_progress("正在准备...", 10)
@@ -82,7 +79,7 @@ class VideoMixin:
                         with self.resource_lock:
                             self.shots_data = loaded
                         self.log(f"   📂 从文件加载分镜数据: {len(self.shots_data)} 个")
-                    except (json.JSONDecodeError, Exception) as e:
+                    except Exception as e:
                         self.log(f"   ⚠️ 分镜数据文件损坏，请重新生成分镜")
                         self.shots_data = []
                 else:
@@ -254,8 +251,9 @@ class VideoMixin:
                         for shot in self.shots_data:
                             image_path = os.path.join(self.images_dir, shot['image_file'])
                             if not os.path.exists(image_path):
+                                # 缺失图片不推进 prev_end，其时间片会并入下一张可用图片，
+                                # 否则后续图片整体提前导致音画不同步
                                 self.log(f"   ⚠️ 图片缺失: {shot['image_file']}")
-                                prev_end = shot['end']  # 仍然更新时间戳，避免后续gap计算错误
                                 continue
                             
                             shot_dur = shot['end'] - shot['start']
@@ -317,6 +315,15 @@ class VideoMixin:
                             log_callback=_ffmpeg_log
                         )
                         
+                        if success and (self.task_cancelled or not self.task_running):
+                            # 取消后即使进程返回成功也不保留半成品，不回写完成状态
+                            self.log("⚠️ 渲染已取消，丢弃未完成的输出文件")
+                            try:
+                                if os.path.exists(output_path):
+                                    os.remove(output_path)
+                            except OSError as _diag_exc:
+                                log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
+                            return
                         if success:
                             _video_elapsed = time.time() - _video_start_time
                             _video_min = int(_video_elapsed // 60)
@@ -353,49 +360,54 @@ class VideoMixin:
             from PIL import Image as PILImage
             
             def _load_and_resize_single(shot_item):
-                shot, w, h = shot_item
+                shot_idx, shot, w, h = shot_item
                 image_path = os.path.join(self.images_dir, shot['image_file'])
                 if not os.path.exists(image_path):
-                    return (shot, None)
+                    return (shot_idx, shot, None)
                 try:
                     with PILImage.open(image_path) as orig_img:
                         img = self._resize_image_to_fit(orig_img, w, h)
-                    return (shot, img)
+                    return (shot_idx, shot, img)
                 except Exception:
-                    return (shot, None)
+                    return (shot_idx, shot, None)
             
             load_batch_size = min(16, total_shots)
             self.log(f"   ⚡ 多线程加载: {load_batch_size}线程并行预加载图片")
             
-            shot_img_map = {}
+            # 按分镜索引保存预加载图像，避免多个分镜共用同一 image_file 时互相覆盖或重复关闭
+            shot_images = [None] * total_shots
             load_start = time.time()
             with ThreadPoolExecutor(max_workers=load_batch_size) as loader_pool:
-                load_tasks = [(shot, width, height) for shot in self.shots_data]
-                for shot, img in loader_pool.map(_load_and_resize_single, load_tasks):
+                load_tasks = [(i, shot, width, height) for i, shot in enumerate(self.shots_data)]
+                for shot_idx, shot, img in loader_pool.map(_load_and_resize_single, load_tasks):
                     if img is not None:
-                        shot_img_map[shot['image_file']] = img
+                        shot_images[shot_idx] = img
                     else:
                         self.log(f"      ⚠️ 图片缺失: {shot['image_file']}")
             
             load_elapsed = time.time() - load_start
-            self.log(f"   ✅ 图片预加载完成: {len(shot_img_map)}/{total_shots} 张 (耗时 {load_elapsed:.1f}s)")
+            self.log(f"   ✅ 图片预加载完成: {sum(1 for x in shot_images if x is not None)}/{total_shots} 张 (耗时 {load_elapsed:.1f}s)")
             
             processed_shots = 0
             intermediate_clips = []
             clips = []
-            for shot in self.shots_data:
+            prev_shot_end = None
+            for shot_idx, shot in enumerate(self.shots_data):
                 if check_cancelled():
                     # 修复：同时清理 clips 和 intermediate_clips
-                    for img in shot_img_map.values():
-                        try: img.close()
-                        except Exception: pass
-                    shot_img_map.clear()
+                    for img in shot_images:
+                        if img is not None:
+                            try: img.close()
+                            except Exception as _diag_exc:
+                                log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
                     for ic in intermediate_clips:
                         try: ic.close()
-                        except Exception: pass
+                        except Exception as _diag_exc:
+                            log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
                     for c in clips:
                         try: c.close()
-                        except Exception: pass
+                        except Exception as _diag_exc:
+                            log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
                     return
                 
                 processed_shots += 1
@@ -403,23 +415,16 @@ class VideoMixin:
                 if processed_shots % 5 == 0 or processed_shots == total_shots:
                     self.update_task_progress(f"正在创建视频片段 ({processed_shots}/{total_shots})...", progress)
                 
-                img = shot_img_map.get(shot['image_file'])
+                img = shot_images[shot_idx]
                 if img is None:
                     continue
                 
                 shot_duration = shot['end'] - shot['start']
                 if shot_duration <= 0:
                     self.log(f"      ⚠️ 分镜时间戳无效，跳过: {shot.get('image_file', '未知')}")
-                    try: img.close()
-                    except Exception: pass
                     continue
                 
                 clip = ImageClip(np.array(img)).with_duration(shot_duration)
-                
-                try:
-                    img.close()
-                except Exception:
-                    pass
                 
                 if animation_type != "无":
                     old_clip = clip
@@ -427,15 +432,34 @@ class VideoMixin:
                     if clip is not old_clip:
                         intermediate_clips.append(old_clip)
                 
+                clip_start = shot['start']
                 if transition_type == "交叉淡化" and shot_duration > 0.6:
+                    # 真正的交叉淡化：当前片段提前入场并延长时长，与上一片段重叠淡入，
+                    # 而不是 FadeIn+FadeOut 造成的淡入淡出黑屏
                     crossfade_dur = min(0.3, shot_duration * 0.15)
-                    old_clip = clip
-                    clip = clip.with_effects([vfx.FadeIn(crossfade_dur), vfx.FadeOut(crossfade_dur)])
-                    if clip is not old_clip:
-                        intermediate_clips.append(old_clip)
+                    if clips and prev_shot_end is not None:
+                        clip_start = max(0.0, clip_start - crossfade_dur)
+                        actual_shift = shot['start'] - clip_start
+                        old_clip = clip
+                        clip = clip.with_duration(shot_duration + actual_shift).with_effects([vfx.CrossFadeIn(max(0.05, actual_shift))])
+                        if clip is not old_clip:
+                            intermediate_clips.append(old_clip)
+                    else:
+                        old_clip = clip
+                        clip = clip.with_effects([vfx.FadeIn(min(0.3, shot_duration * 0.15))])
+                        if clip is not old_clip:
+                            intermediate_clips.append(old_clip)
                 
-                clip = clip.with_start(shot['start'])
+                clip = clip.with_start(clip_start)
                 clips.append(clip)
+                prev_shot_end = shot['end']
+            
+            # 所有片段已复制帧数据，统一关闭预加载的 PIL 图像
+            for img in shot_images:
+                if img is not None:
+                    try: img.close()
+                    except Exception as _diag_exc:
+                        log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             
             if not clips:
                 self.log("❌ 没有有效的图片文件")
@@ -510,8 +534,8 @@ class VideoMixin:
             if old_final_clip is not final_clip:
                 try:
                     old_final_clip.close()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             self.log("   ✅ 音频轨道添加成功")
             
             # 步骤12: 渲染视频
@@ -573,6 +597,9 @@ class VideoMixin:
                     
                     def bars_callback(self, bar, attr, value, old_value=None):
                         try:
+                            # 渲染过程中检测取消请求，通过抛出异常中断 moviepy 编码
+                            if getattr(self.app, 'task_cancelled', False) or not getattr(self.app, 'task_running', True):
+                                raise RuntimeError("__RENDER_CANCELLED__")
                             bar_data = self.bars.get(bar, {})
                             index = bar_data.get('index', 0)
                             total = bar_data.get('total', 0)
@@ -582,7 +609,14 @@ class VideoMixin:
                             
                             pct = (index / total) * 100
                             
-                            is_video = (total >= self._expected_total * 0.5)
+                            # 优先根据进度条名称区分音视频，避免按总量猜测导致误判
+                            _bar_name = str(bar).lower()
+                            if 'audio' in _bar_name:
+                                is_video = False
+                            elif 'video' in _bar_name or 'frame' in _bar_name:
+                                is_video = True
+                            else:
+                                is_video = (total >= self._expected_total * 0.5)
                             
                             if is_video:
                                 if self._video_bar is None:
@@ -618,18 +652,47 @@ class VideoMixin:
                                 self.app.log(f"   📊 {phase_label}: {_log_pct}%")
                             
                             self._last_progress_pct = pct
-                        except Exception:
-                            pass
+                        except RuntimeError:
+                            raise
+                        except Exception as _diag_exc:
+                            log_swallowed("video:VideoMixin.generate_video._MoviePyProgressLogger.bars_callback", _diag_exc, "debug")
                     
                     def callback(self, **kw):
                         pass
                 
                 _moviepy_logger = _MoviePyProgressLogger(self, _moviepy_total_frames)
-                
+
+                # P2.2: 高分辨率长视频采用分段编码 + FFmpeg concat，降低峰值内存
+                from video_generator.segment_renderer import render_clip_segmented, should_segment
+                _use_segmented = should_segment(width, height, audio_duration)
+
+                def _write_moviepy(path, codec, preset, params, log_obj):
+                    if _use_segmented:
+                        try:
+                            render_clip_segmented(
+                                final_clip, path, fps=30, codec=codec, audio_codec='aac',
+                                preset=preset, ffmpeg_params=params, logger_obj=self.log,
+                                progress_callback=lambda done, total: self.update_task_progress(
+                                    f"分段编码 {done}/{total}", 70 + int(done / max(total, 1) * 25)
+                                ),
+                                cancel_check=lambda: self.task_cancelled or not self.task_running,
+                            )
+                            return
+                        except RuntimeError as _seg_exc:
+                            if "__RENDER_CANCELLED__" in str(_seg_exc):
+                                raise
+                            self.log(f"      ⚠️ 分段编码回退单次编码: {_seg_exc}")
+                        except Exception as _seg_exc:
+                            self.log(f"      ⚠️ 分段编码回退单次编码: {_seg_exc}")
+                    final_clip.write_videofile(
+                        path, fps=30, codec=codec, audio_codec='aac',
+                        preset=preset, ffmpeg_params=params, logger=log_obj,
+                    )
+
                 encoder_desc = gpu_encoder if use_gpu else 'libx264'
                 total_frames_desc = _moviepy_total_frames
                 self.log(f"   🔄 正在渲染视频... ({encoder_desc})")
-                
+
                 if use_gpu:
                     hw_params = ['-movflags', '+faststart', '-threads', '0']
                     if gpu_encoder == 'h264_nvenc':
@@ -640,25 +703,40 @@ class VideoMixin:
                                 self.video_renderer = HardwareAcceleratedRenderer()
                             nvenc_extra = self.video_renderer._build_nvenc_extra_params()
                             hw_params.extend(nvenc_extra)
-                        except Exception:
-                            pass
-                    final_clip.write_videofile(output_path, fps=30, codec=gpu_encoder, audio_codec='aac', preset=gpu_preset, ffmpeg_params=hw_params, logger=_moviepy_logger)
+                        except Exception as _diag_exc:
+                            log_swallowed("video:VideoMixin.generate_video", _diag_exc, "warning")
+                    _write_moviepy(output_path, gpu_encoder, gpu_preset, hw_params, _moviepy_logger)
                 else:
-                    final_clip.write_videofile(output_path, fps=30, codec='libx264', audio_codec='aac', preset='medium', ffmpeg_params=['-movflags', '+faststart', '-threads', '0', '-crf', '20'], logger=_moviepy_logger)
+                    _write_moviepy(output_path, 'libx264', 'medium',
+                                   ['-movflags', '+faststart', '-threads', '0', '-crf', '20'],
+                                   _moviepy_logger)
             except Exception as e:
+                if "__RENDER_CANCELLED__" in str(e) or self.task_cancelled or not self.task_running:
+                    raise
                 if use_gpu:
                     self._log_exception(f"      ⚠️ GPU渲染失败，切换CPU", e)
                     self.log("      🖥️ 切换为CPU渲染 (libx264, preset='medium')")
                     self._gpu_encoder_cache = (False, 'libx264', 'medium')
                     try:
-                        from proglog import ProgressBarLogger as _PBL2
                         _fallback_logger = _MoviePyProgressLogger(self, _moviepy_total_frames)
                     except Exception:
                         _fallback_logger = None
-                    final_clip.write_videofile(output_path, fps=30, codec='libx264', audio_codec='aac', preset='medium', ffmpeg_params=['-movflags', '+faststart', '-threads', '0', '-crf', '20'], logger=_fallback_logger)
+                    _write_moviepy(output_path, 'libx264', 'medium',
+                                   ['-movflags', '+faststart', '-threads', '0', '-crf', '20'],
+                                   _fallback_logger)
                 else:
                     raise
             
+            # 完成前再次确认未被取消，避免取消后仍写完成状态
+            if self.task_cancelled or not self.task_running:
+                self.log("⚠️ 渲染已取消")
+                try:
+                    if os.path.exists(output_path):
+                        os.remove(output_path)
+                except OSError as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
+                return
+
             # 完成
             _video_elapsed = time.time() - _video_start_time
             _video_min = int(_video_elapsed // 60)
@@ -679,32 +757,42 @@ class VideoMixin:
             self._open_folder(os.path.dirname(output_path))
             
         except Exception as e:
-            _video_elapsed = time.time() - _video_start_time
-            _video_min = int(_video_elapsed // 60)
-            _video_sec = int(_video_elapsed % 60)
-            self.log("\n❌ 视频生成失败，请检查文件和配置是否正确")
-            self.log(f"   ⏱️ 已耗时: {_video_min}分{_video_sec}秒 ({_video_elapsed:.1f}s)")
-            safe_print_exc()
+            if "__RENDER_CANCELLED__" in str(e) or self.task_cancelled or not self.task_running:
+                self.log("❌ 任务已被取消，渲染已中止")
+            else:
+                _video_elapsed = time.time() - _video_start_time
+                _video_min = int(_video_elapsed // 60)
+                _video_sec = int(_video_elapsed % 60)
+                self.log("\n❌ 视频生成失败，请检查文件和配置是否正确")
+                self.log(f"   ⏱️ 已耗时: {_video_min}分{_video_sec}秒 ({_video_elapsed:.1f}s)")
+                safe_print_exc()
         finally:
             for clip in clips:
                 try: clip.close()
-                except Exception: pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             for ic in intermediate_clips:
                 try: ic.close()
-                except Exception: pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             if background:
                 try: background.close()
-                except Exception: pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             if final_clip:
                 try: final_clip.close()
-                except Exception: pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             if audio:
                 try: audio.close()
-                except Exception: pass
-            if 'shot_img_map' in locals():
-                for img in shot_img_map.values():
-                    try: img.close()
-                    except Exception: pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
+            if 'shot_images' in locals():
+                for img in shot_images:
+                    if img is not None:
+                        try: img.close()
+                        except Exception as _diag_exc:
+                            log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
             self._active_audio = None
             self._active_clips = None
             self._active_background = None
@@ -714,8 +802,8 @@ class VideoMixin:
             self._set_action_buttons_state("normal")
             try:
                 gc.collect()
-            except Exception:
-                pass
+            except Exception as _diag_exc:
+                log_swallowed("video:VideoMixin.generate_video", _diag_exc, "debug")
     
 
     def apply_animation_effect_prerender(self, clip, animation_type="缩放"):
@@ -793,8 +881,8 @@ class VideoMixin:
                     if _cached_ref[0] is not None:
                         _cached_ref[0].close()
                         _cached_ref[0] = None
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin.apply_animation_effect_prerender._on_clip_close", _diag_exc, "debug")
             animated_clip.on_close = _on_clip_close
             return animated_clip
         except Exception as e:
@@ -961,8 +1049,8 @@ class VideoMixin:
             from video_generator.cloud_image_client import is_cloud_image_enabled
             if is_cloud_image_enabled():
                 return True
-        except ImportError:
-            pass
+        except ImportError as _diag_exc:
+            log_swallowed("video:VideoMixin._check_sd_available", _diag_exc, "debug")
 
         api_url = self.sd_api_url_var.get() if hasattr(self, 'sd_api_url_var') else Config.SD_API_BASE_URL
         try:
@@ -970,8 +1058,8 @@ class VideoMixin:
             if resp.status_code == 200:
                 self._sd_api_connected = True
                 return True
-        except Exception:
-            pass
+        except Exception as _diag_exc:
+            log_swallowed("video:VideoMixin._check_sd_available", _diag_exc, "warning")
         return False
 
     def _start_render_thread(self, mode="full_generation"):
@@ -1031,12 +1119,12 @@ class VideoMixin:
                     self.cache_clear()
                     try:
                         prompt_cache.clear()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "warning")
                     try:
                         image_cache.clear()
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "warning")
                     
                     try:
                         if hasattr(self, 'state_manager') and isinstance(self.state_manager, dict):
@@ -1045,8 +1133,8 @@ class VideoMixin:
                                 'count': 0,
                                 'data': []
                             }
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                     
                     self.log("✅ 旧数据已清除，开始生成分镜...")
                     self.generate_shots(auto_mode=True)
@@ -1173,39 +1261,40 @@ class VideoMixin:
                 self._waiting_for_sd = False
                 try:
                     self._unload_ollama_models(log_prefix="🔄 任务结束: ")
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                 try:
                     if hasattr(self, 'whisper_model') and self.whisper_model:
                         self._safe_release_whisper_gpu()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                 # 注意：不在 finally 中无条件清空 shots_data
                 # 分镜数据已保存到 shots_data.json 文件，内存中保留供用户查看/重新生成
                 # 仅在任务被取消时才清空内存中的分镜数据
-                with self.task_lock:
-                    _was_cancelled = not self.task_running
+                # 使用独立取消标记判断：generate_video 成功结束时也会把 task_running 置 False，
+                # 不能再以 not task_running 判断是否被取消。
+                _was_cancelled = self.task_cancelled
                 if _was_cancelled:
                     try:
                         if hasattr(self, 'shots_data') and self.shots_data:
                             self.shots_data = []
-                    except Exception:
-                        pass
+                    except Exception as _diag_exc:
+                        log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                 try:
                     prompt_cache.clear()
                     image_cache.clear()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "warning")
                 try:
                     import torch
                     if torch.cuda.is_available():
                         torch.cuda.empty_cache()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                 try:
                     gc.collect()
-                except Exception:
-                    pass
+                except Exception as _diag_exc:
+                    log_swallowed("video:VideoMixin._start_render_thread.render_video_worker", _diag_exc, "debug")
                 with self.task_lock:
                     self.task_running = False
                 self._set_action_buttons_state("normal")
