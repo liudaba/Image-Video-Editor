@@ -12,11 +12,12 @@ def _validate_password_strength(v: str) -> str:
     if not re.search(r"\d", v):
         raise ValueError("密码必须包含数字")
     # 检查常见弱密码
+    # 统一小写比较，避免混合大小写弱密码绕过
     weak_passwords = {
         "123456", "12345678", "123456789", "1234567890", "password", "password1",
         "password123", "qwerty", "qwerty12", "qwerty123", "abc123", "abc123456",
         "111111", "123123", "admin", "admin123", "letmein", "welcome", "iloveyou",
-        "11111111", "00000000", "66666666", "88888888", "Aa123456", "Passw0rd",
+        "11111111", "00000000", "66666666", "88888888", "aa123456", "passw0rd",
     }
     if v.lower() in weak_passwords:
         raise ValueError("密码过于简单，请使用更强的密码")

@@ -73,10 +73,11 @@ cd f:\shipinshengcheng\Image-Video-Editor\backend
 # 3. 启动后端（端口 9000，避免与 8000 冲突）
 uvicorn app.main:app --host 0.0.0.0 --port 9000
 
-# 4. 客户端 config.json 中 api_base_url 临时改为 http://localhost:9000
+# 4. 启动客户端前设置环境变量（无需修改 config.json，api_base_url 已改为 ECDSA 签名校验）：
+#    $env:VIDEOGEN_API_BASE_URL = "http://localhost:9000"
 # 5. 测试完毕后：
 #    - 关停 uvicorn 进程（Ctrl+C）
-#    - config.json 的 api_base_url 恢复为 http://8.141.101.155
+#    - 清除环境变量 Remove-Item Env:VIDEOGEN_API_BASE_URL
 ```
 
 ### 3.4 本地环境配置文件
@@ -169,7 +170,7 @@ python sync_to_server.py --templates  # 仅模板文件
 |------|------|---------|
 | ECDSA 私钥（`.license_sign_private.pem`） | 服务端签名授权数据 | 仅服务端，绝不随客户端分发 |
 | ECDSA 公钥（`.license_verify_pubkey.pem`） | 客户端验证签名 | 随客户端打包 |
-| HMAC 密钥（`.license_verify_key`） | 旧版兼容签名 | 随客户端打包 |
+| HMAC 密钥（`.license_verify_key`） | 旧版兼容签名（客户端已停用 v1 验签） | 仅历史遗留，不再分发 |
 
 - **密钥轮换**：运行 `python generate_signing_keys.py`，然后同步到服务端和客户端
 - **密钥文件安全**：私钥不得提交到公开仓库（已在 .gitignore 中排除）

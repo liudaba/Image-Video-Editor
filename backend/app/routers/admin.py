@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from typing import Optional, List
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, desc, or_, delete, update
 
@@ -66,19 +66,15 @@ class LicenseKeyGenerate(BaseModel):
 class UserCreate(BaseModel):
     username: str = Field(..., min_length=3, max_length=50)
     email: str = Field(..., max_length=255)
-    password: str = Field(..., min_length=6, max_length=128)
+    password: str = Field(..., min_length=8, max_length=128)
     is_admin: bool = False
     is_active: bool = True
     plan_type: Optional[str] = None
 
-    @staticmethod
-    def validate_password_strength(v: str) -> str:
-        if len(v) < 6:
-            raise ValueError("密码至少6位")
-        return v
-
-    def model_post_init(self, __context):
-        self.validate_password_strength(self.password)
+    @field_validator("password")
+    @classmethod
+    def validate_password_strength(cls, v):
+        return _validate_password_strength(v)
 
 
 @router.get("/stats")

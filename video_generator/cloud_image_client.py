@@ -451,10 +451,13 @@ def test_cloud_image_connection(api_key, provider_id, model=None, custom_base_ur
             )
             if response.status_code == 200:
                 return True, "连接成功！Stability AI 账号验证通过"
-            elif response.status_code == 401:
-                return False, "API Key无效"
-            else:
-                return True, f"连接可能成功（HTTP {response.status_code}）"
+            if response.status_code in (401, 403):
+                return False, "API Key 无效或没有权限"
+            if response.status_code == 404:
+                return False, "接口地址不存在，请检查自定义 URL"
+            if response.status_code == 429:
+                return True, "连接成功（请求频率受限，请稍后使用）"
+            return False, f"API 错误（HTTP {response.status_code}）"
         except Exception as e:
             return False, f"连接失败: {type(e).__name__} - {str(e)[:80]}"
 

@@ -65,26 +65,16 @@ def _get_bundled_key_candidates(filename: str):
 def _get_verify_key_path() -> str:
     """获取签名验证公钥路径
 
-    优先查找打包内置目录（_MEIPASS/_internal），避免exe同级可写目录被替换公钥；
-    仅在内置目录缺失时回退到exe同级目录。
+    打包版只允许使用内置只读资源目录（_MEIPASS/_internal），禁止回退到
+    exe 同级可写目录，避免攻击者替换公钥；源码运行才允许读取项目根目录。
     """
     for path in _get_bundled_key_candidates(".license_verify_pubkey.pem"):
         if os.path.exists(path):
             return path
-
-    # 回退：exe同级目录（源码运行或旧版打包布局）
+    if getattr(sys, "frozen", False):
+        return ""
     primary = os.path.join(_get_app_dir(), ".license_verify_pubkey.pem")
-    if os.path.exists(primary):
-        return primary
-    return primary
-
-
-def _get_verify_hmac_key_path() -> str:
-    """获取 HMAC 旧版验证密钥路径（同样优先使用打包内置目录）"""
-    for path in _get_bundled_key_candidates(".license_verify_key"):
-        if os.path.exists(path):
-            return path
-    return os.path.join(_get_app_dir(), ".license_verify_key")
+    return primary if os.path.exists(primary) else ""
 
 
 class LicenseManager:
@@ -902,7 +892,7 @@ class LicenseManager:
             True 如果签名验证通过
         """
         sig = data.get("_sig") or data.get("sig")
-        sig_ver = data.get("_sig_ver") or data.get("sig_ver", 1)
+        sig_ver = data.get("_sig_ver") if "_sig_ver" in data else data.get("sig_ver", 0)
 
         if not sig:
             return False
@@ -915,31 +905,21 @@ class LicenseManager:
             }
             payload = json.dumps(check, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-            if isinstance(sig_ver, bool) or sig_ver not in (1, 2):
-                logger.warning("不支持的许可证签名版本: %r", sig_ver)
+            # 仅接受 ECDSA v2；旧版对称 HMAC v1 可被持有密钥者伪造，不再兼容
+            if isinstance(sig_ver, bool) or sig_ver != 2:
+                logger.warning("不支持的许可证签名版本（仅接受 ECDSA v2）: %r", sig_ver)
                 return False
-            if sig_ver == 2:
-                # ECDSA 签名验证
-                pubkey_path = _get_verify_key_path()  # 优先打包内置目录，回退exe同级目录
-                if os.path.exists(pubkey_path):
-                    from cryptography.hazmat.primitives import serialization
-                    from cryptography.hazmat.primitives.asymmetric import ec
-                    from cryptography.hazmat.primitives import hashes
-                    with open(pubkey_path, "rb") as f:
-                        public_key = serialization.load_pem_public_key(f.read())
-                    public_key.verify(bytes.fromhex(sig), payload, ec.ECDSA(hashes.SHA256()))  # type: ignore[call-arg]
-                    return True
+            pubkey_path = _get_verify_key_path()
+            if not pubkey_path:
+                logger.error("未找到内置许可证验签公钥，拒绝本地授权数据")
                 return False
-            elif sig_ver == 1:
-                # HMAC 签名验证（旧版兼容）
-                verify_key_path = _get_verify_hmac_key_path()
-                if os.path.exists(verify_key_path):
-                    import hmac as _hmac
-                    with open(verify_key_path, "rb") as f:
-                        key = f.read().strip()
-                    expected = _hmac.new(key, payload, hashlib.sha256).hexdigest()
-                    return _hmac.compare_digest(expected, sig)
-                return False
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import ec
+            from cryptography.hazmat.primitives import hashes
+            with open(pubkey_path, "rb") as f:
+                public_key = serialization.load_pem_public_key(f.read())
+            public_key.verify(bytes.fromhex(sig), payload, ec.ECDSA(hashes.SHA256()))  # type: ignore[call-arg]
+            return True
         except Exception as e:
             logger.debug("签名验证异常: %s", e)
 

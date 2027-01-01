@@ -15,7 +15,7 @@ from pathlib import Path
 logger = logging.getLogger("version")
 
 # P3.3: 版本号与构建号支持构建时注入，不再手工维护
-__version__ = os.environ.get("VIDEOGEN_VERSION", "").strip() or "1.0.22"
+__version__ = os.environ.get("VIDEOGEN_VERSION", "").strip() or "1.0.23"
 __app_name__ = "短视频生成器"
 __app_name_en__ = "VideoGen"
 

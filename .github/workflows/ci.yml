@@ -32,4 +32,4 @@ jobs:
         run: python -m mypy backend/app video_generator
 
       - name: Backend & client regression tests
-        run: python -m pytest backend/tests/test_regression.py -q
+        run: python -m pytest backend/tests -q

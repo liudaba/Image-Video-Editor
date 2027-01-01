@@ -2497,7 +2497,8 @@ class UIHandlersMixin:
                             llm_prov_val = PROVIDER_CONFIG.get("deepseek", {}).get("name", "DeepSeek 深度求索")
                     self.cloud_llm_provider_var.set(llm_prov_val)
                 if 'cloud_llm_api_key' in config and hasattr(self, 'cloud_llm_api_key_var'):
-                    self.cloud_llm_api_key_var.set(config['cloud_llm_api_key'])
+                    from video_generator.crypto_utils import unprotect_secret
+                    self.cloud_llm_api_key_var.set(unprotect_secret(config['cloud_llm_api_key']))
                 if 'cloud_llm_model' in config and hasattr(self, 'cloud_llm_model_var'):
                     # 优先使用cloud_llm_model_id，兼容旧版本只有显示名的情况
                     model_id = config.get('cloud_llm_model_id', '')
@@ -2530,7 +2531,8 @@ class UIHandlersMixin:
                 if 'cloud_asr_enabled' in config and hasattr(self, 'cloud_asr_enabled_var'):
                     self.cloud_asr_enabled_var.set(config['cloud_asr_enabled'])
                 if 'cloud_asr_api_key' in config and hasattr(self, 'cloud_asr_api_key_var'):
-                    self.cloud_asr_api_key_var.set(config['cloud_asr_api_key'])
+                    from video_generator.crypto_utils import unprotect_secret
+                    self.cloud_asr_api_key_var.set(unprotect_secret(config['cloud_asr_api_key']))
                 if 'cloud_asr_provider' in config and hasattr(self, 'cloud_asr_provider_var'):
                     # 兼容旧版本：配置中可能是ID而非显示名
                     asr_prov_val = config['cloud_asr_provider']
@@ -2585,7 +2587,8 @@ class UIHandlersMixin:
                             img_prov_val = IMAGE_PROVIDER_CONFIG.get("siliconflow", {}).get("name", "硅基流动 SiliconFlow")
                     self.cloud_image_provider_var.set(img_prov_val)
                 if 'cloud_image_api_key' in config and hasattr(self, 'cloud_image_api_key_var'):
-                    self.cloud_image_api_key_var.set(config['cloud_image_api_key'])
+                    from video_generator.crypto_utils import unprotect_secret
+                    self.cloud_image_api_key_var.set(unprotect_secret(config['cloud_image_api_key']))
                 if 'cloud_image_model' in config and hasattr(self, 'cloud_image_model_var'):
                     # 优先使用cloud_image_model_id，兼容旧版本
                     img_model_id = config.get('cloud_image_model_id', '')
@@ -2668,6 +2671,7 @@ class UIHandlersMixin:
                 log_swallowed("ui_handlers:UIHandlersMixin.save_config", _diag_exc, "debug")
             
             _w, _h = validate_image_size(self.width_var.get(), self.height_var.get())
+            from video_generator.crypto_utils import protect_secret
             config = {
                 'api_base_url': existing_config.get('api_base_url', 'https://api.wangzha178.com'),
                 'model': self.model_var.get(),
@@ -2688,19 +2692,19 @@ class UIHandlersMixin:
                 'batch_size': self.batch_size_var.get() if hasattr(self, 'batch_size_var') else 2,
                 'cloud_llm_enabled': self.cloud_llm_enabled_var.get() if hasattr(self, 'cloud_llm_enabled_var') else False,
                 'cloud_llm_provider': self._resolve_provider_id(self.cloud_llm_provider_var.get()) if hasattr(self, 'cloud_llm_provider_var') else 'deepseek',
-                'cloud_llm_api_key': self.cloud_llm_api_key_var.get() if hasattr(self, 'cloud_llm_api_key_var') else '',
+                'cloud_llm_api_key': protect_secret(self.cloud_llm_api_key_var.get()) if hasattr(self, 'cloud_llm_api_key_var') else '',
                 'cloud_llm_model': getattr(self, '_cloud_selected_model_id', '') or 'deepseek-chat',
                 'cloud_llm_model_id': getattr(self, '_cloud_selected_model_id', '') or 'deepseek-chat',
                 'cloud_llm_custom_url': self.cloud_llm_custom_url_var.get() if hasattr(self, 'cloud_llm_custom_url_var') else '',
                 'cloud_asr_enabled': self.cloud_asr_enabled_var.get() if hasattr(self, 'cloud_asr_enabled_var') else False,
-                'cloud_asr_api_key': self.cloud_asr_api_key_var.get() if hasattr(self, 'cloud_asr_api_key_var') else '',
+                'cloud_asr_api_key': protect_secret(self.cloud_asr_api_key_var.get()) if hasattr(self, 'cloud_asr_api_key_var') else '',
                 'cloud_asr_provider': self._resolve_asr_provider_id(self.cloud_asr_provider_var.get()) if hasattr(self, 'cloud_asr_provider_var') else 'openai',
                 'cloud_asr_model': getattr(self, '_cloud_selected_asr_model_id', '') or 'whisper-1',
                 'cloud_asr_model_id': getattr(self, '_cloud_selected_asr_model_id', '') or 'whisper-1',
                 'cloud_asr_custom_url': self.cloud_asr_custom_url_var.get() if hasattr(self, 'cloud_asr_custom_url_var') else '',
                 'cloud_image_enabled': self.cloud_image_enabled_var.get() if hasattr(self, 'cloud_image_enabled_var') else False,
                 'cloud_image_provider': self._resolve_image_provider_id(self.cloud_image_provider_var.get()) if hasattr(self, 'cloud_image_provider_var') else 'siliconflow',
-                'cloud_image_api_key': self.cloud_image_api_key_var.get() if hasattr(self, 'cloud_image_api_key_var') else '',
+                'cloud_image_api_key': protect_secret(self.cloud_image_api_key_var.get()) if hasattr(self, 'cloud_image_api_key_var') else '',
                 'cloud_image_model': getattr(self, '_cloud_selected_image_model_id', '') or 'stabilityai/stable-diffusion-xl-base-1.0',
                 'cloud_image_model_id': getattr(self, '_cloud_selected_image_model_id', '') or 'stabilityai/stable-diffusion-xl-base-1.0',
                 'cloud_image_custom_url': self.cloud_image_custom_url_var.get() if hasattr(self, 'cloud_image_custom_url_var') else '',
@@ -2709,24 +2713,6 @@ class UIHandlersMixin:
             
             with open(self.config_file, 'w', encoding='utf-8') as f:
                 json.dump(config, f, ensure_ascii=False, indent=2)
-            
-            # 更新配置签名文件，防止下次加载时签名校验失败
-            try:
-                import hmac as _hmac
-                import hashlib as _hashlib
-                with open(self.config_file, 'r', encoding='utf-8') as f:
-                    raw_content = f.read()
-                sig_key = "VideoGen2025ConfigSignatureKey_v1"
-                sig = _hmac.new(
-                    sig_key.encode("utf-8"),
-                    raw_content.encode("utf-8"),
-                    _hashlib.sha256
-                ).hexdigest()
-                sig_path = self.config_file + ".sig"
-                with open(sig_path, 'w', encoding='utf-8') as sf:
-                    sf.write(sig)
-            except Exception as _diag_exc:
-                log_swallowed("ui_handlers:UIHandlersMixin.save_config", _diag_exc, "warning")
             
             self.log("✅ 配置保存完成")
         except Exception as e:

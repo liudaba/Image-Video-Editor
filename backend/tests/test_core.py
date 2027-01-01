@@ -7,12 +7,15 @@ from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://videogen:videogen@localhost:5432/videogen_test")
+os.environ.setdefault("DATABASE_URL", "sqlite+aiosqlite:///:memory:")
 os.environ.setdefault("JWT_SECRET_KEY", "test-jwt-secret-key-for-unit-tests-only-64chars")
 os.environ.setdefault("HMAC_SIGN_KEY", "test-hmac-sign-key-for-unit-tests-only")
 os.environ.setdefault("VIDEOGEN_ENV", "test")
 
-from app.database import Base, engine, async_session
+from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
+from sqlalchemy.pool import StaticPool
+
+from app.database import Base
 from app.auth import hash_password, verify_password, create_access_token, get_current_user
 from app.services.license_service import (
     sign_license_data, verify_signature,
@@ -23,12 +26,17 @@ from app.models import User, License, LicenseType
 
 @pytest_asyncio.fixture
 async def db():
-    async with engine.begin() as conn:
+    test_engine = create_async_engine(
+        "sqlite+aiosqlite:///:memory:",
+        poolclass=StaticPool,
+        connect_args={"check_same_thread": False},
+    )
+    async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-    async with async_session() as session:
+    factory = async_sessionmaker(test_engine, class_=AsyncSession, expire_on_commit=False)
+    async with factory() as session:
         yield session
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.drop_all)
+    await test_engine.dispose()
 
 
 @pytest.fixture
@@ -74,37 +82,45 @@ class TestAuth:
 
     @pytest.mark.asyncio
     async def test_get_current_user_valid(self, db, sample_user):
+        import types
         db.add(sample_user)
         await db.commit()
         token = create_access_token(data={"user_id": sample_user.id, "username": sample_user.username})
-        user = await get_current_user(token=token, db=db)
+        request = types.SimpleNamespace(cookies={}, headers={})
+        credentials = types.SimpleNamespace(credentials=token)
+        user = await get_current_user(request=request, credentials=credentials, db=db)
         assert user.username == "testuser"
 
     @pytest.mark.asyncio
     async def test_get_current_user_invalid_token(self, db):
+        import types
+        request = types.SimpleNamespace(cookies={}, headers={})
+        credentials = types.SimpleNamespace(credentials="invalidtoken")
         with pytest.raises(Exception):
-            await get_current_user(token="invalidtoken", db=db)
+            await get_current_user(request=request, credentials=credentials, db=db)
 
 
 class TestLicenseService:
     def test_sign_and_verify_signature(self):
         data = {"username": "test", "license_type": "trial", "is_valid": True, "days_left": 7}
-        signed = sign_license_data(data)
+        sig, sig_ver = sign_license_data(data)
+        signed = dict(data, _sig=sig, _sig_ver=sig_ver)
         assert "_sig" in signed
-        assert verify_signature(signed) is True
+        assert verify_signature(signed, sig) is True
 
     def test_verify_signature_tampered(self):
         data = {"username": "test", "license_type": "trial", "is_valid": True, "days_left": 7}
-        signed = sign_license_data(data)
-        signed["days_left"] = 999
-        assert verify_signature(signed) is False
+        sig, sig_ver = sign_license_data(data)
+        tampered = dict(data, _sig=sig, _sig_ver=sig_ver, days_left=999)
+        assert verify_signature(tampered, sig) is False
 
     def test_verify_signature_missing_sig(self):
         data = {"username": "test", "license_type": "trial"}
-        assert verify_signature(data) is False
+        assert verify_signature(data, "") is False
 
-    def test_create_trial_license(self):
-        license_obj = create_trial_license(user_id=1)
+    @pytest.mark.asyncio
+    async def test_create_trial_license(self, db):
+        license_obj = await create_trial_license(db, user_id=1)
         assert license_obj.user_id == 1
         assert license_obj.license_type == LicenseType.TRIAL
         assert license_obj.is_valid is True
@@ -112,10 +128,9 @@ class TestLicenseService:
         assert license_obj.trial_end is not None
 
     def test_generate_license_key(self):
+        import re
         key = generate_license_key()
-        assert key.startswith("VG-")
-        parts = key.split("-")
-        assert len(parts) == 5
+        assert re.fullmatch(r"[A-Z0-9]{4}(?:-[A-Z0-9]{4}){7}", key)
 
     def test_generate_license_key_unique(self):
         keys = {generate_license_key() for _ in range(100)}
@@ -127,7 +142,7 @@ class TestLicenseService:
             user_id=1,
             license_type=LicenseType.TRIAL,
             is_valid=True,
-            trial_end=datetime.now(timezone.utc) + timedelta(days=5),
+            expiry_date=datetime.now(timezone.utc) + timedelta(days=5),
         )
         assert is_license_expired(license_obj) is False
 
@@ -137,7 +152,7 @@ class TestLicenseService:
             user_id=1,
             license_type=LicenseType.TRIAL,
             is_valid=True,
-            trial_end=datetime.now(timezone.utc) - timedelta(days=5),
+            expiry_date=datetime.now(timezone.utc) - timedelta(days=5),
         )
         assert is_license_expired(license_obj) is True
 
@@ -171,7 +186,7 @@ class TestPaymentService:
     def test_generate_order_no(self):
         from app.services.payment_service import generate_order_no
         order_no = generate_order_no()
-        assert order_no.startswith("VG")
+        assert order_no.startswith("ORD")
         assert len(order_no) > 10
 
     def test_generate_order_no_unique(self):

@@ -2,6 +2,8 @@
 """全局配置、预编译正则、HTTP Session - 唯一配置源"""
 from video_generator.diagnostics import log_swallowed
 
+import json
+import os
 import re
 import sys
 import requests
@@ -9,7 +11,7 @@ import threading
 class Config:
     OLLAMA_BASE_URL = "http://localhost:11434"
     SD_API_BASE_URL = "http://127.0.0.1:8080"
-    API_BASE_URL = ""
+    API_BASE_URL = "https://api.wangzha178.com"
     API_TIMEOUT_SHORT = 3
     API_TIMEOUT_MEDIUM = 5
     API_TIMEOUT_LONG = 180
@@ -103,10 +105,15 @@ def sanitize_url(url):
 
 
 def get_api_base_url():
-    """从config.json读取API基础地址，校验签名防止篡改，失败则使用默认值。"""
+    """从config.json读取API基础地址，校验 api_base_url 的 ECDSA 签名，失败则使用官方默认地址。
+
+    开发联调可通过环境变量 VIDEOGEN_API_BASE_URL 覆盖，无需修改 config.json。
+    """
     try:
-        import os
-        import json
+        import logging
+        env_url = os.environ.get("VIDEOGEN_API_BASE_URL", "").strip()
+        if env_url:
+            return env_url.rstrip("/")
         if getattr(sys, 'frozen', False):
             base_dir = os.path.dirname(sys.executable)
         else:
@@ -120,32 +127,27 @@ def get_api_base_url():
         config_path = os.path.join(base_dir, "config.json")
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
-                raw_content = f.read()
-            data = json.loads(raw_content)
+                data = json.loads(f.read())
 
-            # 校验配置文件签名，防止API地址被篡改；缺失签名同样视为未授权配置
+            url = data.get("api_base_url", "").strip().rstrip("/")
             sig_path = config_path + ".sig"
+            if not url:
+                return Config.API_BASE_URL
             if not os.path.exists(sig_path):
-                import logging
-                logging.getLogger("config").warning("config.json 缺少签名文件，忽略未签名配置，使用默认API地址")
+                logging.getLogger("config").warning("config.json 缺少签名文件，使用默认API地址")
                 return Config.API_BASE_URL
             try:
                 with open(sig_path, "r", encoding="utf-8") as sf:
                     stored_sig = sf.read().strip()
                 from .crypto_utils import verify_config_signature
-                if not verify_config_signature(raw_content, stored_sig):
-                    import logging
-                    logging.getLogger("config").warning("config.json 签名校验失败，可能被篡改，使用默认API地址")
+                if not verify_config_signature(url, stored_sig):
+                    logging.getLogger("config").warning("api_base_url 签名校验失败，使用默认API地址")
                     return Config.API_BASE_URL
             except Exception:
-                import logging
-                logging.getLogger("config").warning("config.json 签名校验异常，使用默认API地址")
+                logging.getLogger("config").warning("api_base_url 签名校验异常，使用默认API地址")
                 return Config.API_BASE_URL
 
-            url = data.get("api_base_url", "").strip()
-            if url:
-                url = url.rstrip("/")
-                return url
+            return url
     except Exception as _diag_exc:
         log_swallowed("config:get_api_base_url", _diag_exc, "debug")
     return Config.API_BASE_URL

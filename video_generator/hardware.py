@@ -102,13 +102,31 @@ class HardwareAcceleratedRenderer:
                 creationflags=_SUBPROCESS_FLAGS, **_SUBPROCESS_TEXT_KWARGS
             )
             stdout = result.stdout
-            self._has_cuda = 'h264_nvenc' in stdout
-            self._has_quicksync = 'h264_qsv' in stdout
-            self._has_amf = 'h264_amf' in stdout
+            ffmpeg_bin = _get_ffmpeg_bin()
+            # ffmpeg 编译带编码器不等于本机有对应硬件/驱动，必须实际探测一次
+            self._has_cuda = 'h264_nvenc' in stdout and self._probe_encoder(ffmpeg_bin, 'h264_nvenc')
+            self._has_quicksync = 'h264_qsv' in stdout and self._probe_encoder(ffmpeg_bin, 'h264_qsv')
+            self._has_amf = 'h264_amf' in stdout and self._probe_encoder(ffmpeg_bin, 'h264_amf')
         except Exception:
             self._has_cuda = False
             self._has_quicksync = False
             self._has_amf = False
+
+    @staticmethod
+    def _probe_encoder(ffmpeg_bin, vcodec):
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg_bin, '-hide_banner', '-loglevel', 'error',
+                    '-f', 'lavfi', '-i', 'color=c=black:s=320x240:r=24',
+                    '-frames:v', '5', '-c:v', vcodec, '-f', 'null', '-'
+                ],
+                capture_output=True, text=True, timeout=8,
+                creationflags=_SUBPROCESS_FLAGS, **_SUBPROCESS_TEXT_KWARGS
+            )
+            return probe.returncode == 0
+        except Exception:
+            return False
 
     @property
     def has_cuda(self):

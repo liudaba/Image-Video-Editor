@@ -70,6 +70,9 @@ services:
     volumes:
       - ./keys:/app/keys
       - ./logs:/app/logs
+      # 代码目录只读挂载：sync_to_server.py 上传后重启容器即可生效
+      - ./app:/app/app:ro
+      # 补丁包等静态资源需要写入，单独挂载为可写
       - ./app/static:/app/app/static
     mem_limit: 1g
     cpus: 2

@@ -117,23 +117,19 @@ def post_build():
         internal_dir = os.path.join(OUTPUT_DIR, '_internal')
         if os.path.isdir(internal_dir):
             shutil.copy2(config_src, os.path.join(internal_dir, 'config.json'))
-        # 生成签名（使用 HMAC-SHA256，与 crypto_utils.py verify_config_signature 一致）
+        # 生成签名（ECDSA 私钥仅构建端持有，与 crypto_utils.py verify_config_signature 一致）
         try:
-            import hmac as _hmac
+            from video_generator.crypto_utils import sign_config_url
             with open(config_src, 'r', encoding='utf-8') as f:
-                content = f.read()
-            sig_key = "VideoGen2025ConfigSignatureKey_v1"
-            sig = _hmac.new(
-                sig_key.encode("utf-8"),
-                content.encode("utf-8"),
-                hashlib.sha256
-            ).hexdigest()
+                config_data = json.load(f)
+            sig = sign_config_url(config_data.get('api_base_url', ''))
             for d in [OUTPUT_DIR, internal_dir]:
                 if os.path.isdir(d):
                     with open(os.path.join(d, 'config.json.sig'), 'w') as sf:
                         sf.write(sig)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"  ❌ config.json 签名生成失败: {e}")
+            sys.exit(1)
         print("  ✅ config.json (含签名)")
     else:
         print("  ❌ config.json 缺失！")

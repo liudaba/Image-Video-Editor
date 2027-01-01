@@ -247,7 +247,9 @@ def main():
     )
 
     if force_build or dockerfile_changed or requirements_changed:
-        # 策略3：重建镜像（最慢，Dockerfile 或依赖变更时才需要）
+        # 策略3：后台重建镜像（最慢，Dockerfile 或依赖变更时才需要）
+        # 不先 down 旧容器：构建期间旧服务继续可用；构建失败旧容器不受影响。
+        # 构建命令用 nohup 脱离 SSH 会话，避免 SSH 超时断开导致构建被中断。
         reasons = []
         if force_build:
             reasons.append("强制")
@@ -256,13 +258,65 @@ def main():
         if requirements_changed:
             reasons.append("requirements.txt 变更")
         reason = " + ".join(reasons)
-        print(f"\n  [2/3] {reason}，重建镜像并重启容器...")
-        # 先停止并移除旧容器，避免容器名冲突
-        exec_cmd(ssh, f"cd {SERVER_PROJECT_DIR} && docker compose down api", timeout=30)
-        cmd = f"cd {SERVER_PROJECT_DIR} && docker compose up -d --build api"
-        rc, out, err = exec_cmd(ssh, cmd, timeout=300)
+        print(f"\n  [2/3] {reason}，后台重建镜像并重启容器（旧容器在构建期间保持运行）...")
+        build_cmd = (
+            f"cd {SERVER_PROJECT_DIR} && rm -f build_deploy.log build_deploy.exit && "
+            "nohup sh -c 'docker compose up -d --build api > build_deploy.log 2>&1; "
+            "echo EXIT:$? > build_deploy.exit' >/dev/null 2>&1 < /dev/null &"
+        )
+        rc, _, err = exec_cmd(ssh, build_cmd, timeout=20)
         if rc != 0:
-            print(f"  FAIL: 重建失败: {err}")
+            print(f"  FAIL: 启动构建失败: {err}")
+            ssh.close()
+            sys.exit(1)
+
+        build_timeout = 1800
+        deadline = time.time() + build_timeout
+        build_rc = None
+        last_progress = ""
+        while time.time() < deadline:
+            time.sleep(10)
+            try:
+                rc, out, err = exec_cmd(
+                    ssh,
+                    f"cd {SERVER_PROJECT_DIR} && if [ -f build_deploy.exit ]; then cat build_deploy.exit; else tail -n 1 build_deploy.log 2>/dev/null; fi",
+                    timeout=15,
+                )
+            except Exception as e:
+                print(f"  [WARN] 轮询连接中断，尝试重连: {e}")
+                try:
+                    ssh.close()
+                except Exception:
+                    pass
+                ssh = paramiko.SSHClient()
+                ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+                try:
+                    ssh.connect(SERVER, port=22, username=SERVER_USER, password=password, timeout=15)
+                except Exception as reconnect_err:
+                    print(f"  [WARN] 重连失败，稍后重试: {reconnect_err}")
+                continue
+            if rc != 0:
+                continue
+            line = out.strip()
+            # 退出码文件内容为 EXIT:<数字>
+            if line.startswith("EXIT:") and line[5:].isdigit():
+                build_rc = int(line[5:])
+                break
+            if line and line != last_progress:
+                last_progress = line
+                print(f"  [构建中] {line[:120]}")
+
+        if build_rc is None:
+            print(f"  FAIL: 镜像构建超过 {build_timeout} 秒未完成（构建仍在服务器后台运行）")
+            _, logs, _ = exec_cmd(ssh, f"cd {SERVER_PROJECT_DIR} && tail -n 40 build_deploy.log 2>/dev/null", timeout=15)
+            print(f"  最近构建日志:\n{logs}")
+            ssh.close()
+            sys.exit(1)
+
+        if build_rc != 0:
+            print(f"  FAIL: 镜像重建失败（退出码 {build_rc}），旧容器保持运行")
+            _, logs, _ = exec_cmd(ssh, f"cd {SERVER_PROJECT_DIR} && tail -n 40 build_deploy.log", timeout=15)
+            print(f"  最近构建日志:\n{logs}")
             ssh.close()
             sys.exit(1)
         print(f"  镜像重建完成")

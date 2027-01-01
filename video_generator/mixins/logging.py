@@ -142,13 +142,7 @@ class LoggingMixin:
                 self._log_queue.put_nowait(log_message)
             except Exception as _diag_exc:
                 log_swallowed("logging:LoggingMixin.log", _diag_exc, "debug")
-
-        if hasattr(self, 'root') and self.root and not self._log_flush_scheduled:
-            self._log_flush_scheduled = True
-            try:
-                self.root.after(_LOG_FLUSH_INTERVAL_MS, self._flush_log_queue)
-            except Exception:
-                self._log_flush_scheduled = False
+        # 不在 log() 中直接调用 Tk（后台线程会触发）；由主线程定时轮询 _flush_log_queue
 
     def _log_exception(self, prefix, exc=None):
         """线程安全异常日志 - GUI显示摘要，控制台显示完整堆栈
@@ -230,12 +224,33 @@ class LoggingMixin:
 
         self._ensure_log_queue()
 
+        # 主线程定时轮询日志队列：后台线程只入队，不直接操作 Tkinter
+        self._log_poller_active = True
+        if hasattr(self, 'root') and self.root:
+            try:
+                self.root.after(_LOG_FLUSH_INTERVAL_MS, self._log_flush_tick)
+            except Exception as _diag_exc:
+                log_swallowed("logging:LoggingMixin._setup_smart_scroll", _diag_exc, "debug")
+
         self.txt_log.bind('<MouseWheel>', self._on_log_scroll)
         self.txt_log.bind('<Button-4>', self._on_log_scroll)
         self.txt_log.bind('<Button-5>', self._on_log_scroll)
 
         if hasattr(self, '_log_scrollbar') and self._log_scrollbar:
             self._log_scrollbar.config(command=self._smart_yview)
+
+    def _log_flush_tick(self):
+        """主线程轮询回调：消费日志队列并在下一周期继续调度"""
+        if not getattr(self, '_log_poller_active', True):
+            return
+        try:
+            self._flush_log_queue()
+        finally:
+            if getattr(self, '_log_poller_active', True) and hasattr(self, 'root') and self.root:
+                try:
+                    self.root.after(_LOG_FLUSH_INTERVAL_MS, self._log_flush_tick)
+                except Exception as _diag_exc:
+                    log_swallowed("logging:LoggingMixin._log_flush_tick", _diag_exc, "debug")
 
     def _smart_yview(self, *args):
         """智能滚动条命令：拖动时检测用户是否在底部"""

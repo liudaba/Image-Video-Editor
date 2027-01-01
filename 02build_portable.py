@@ -37,7 +37,6 @@ import subprocess
 import json
 import re
 import hashlib
-import hmac as _hmac
 from pathlib import Path
 
 
@@ -470,18 +469,18 @@ def _copy_config_files(output_dir):
     config_src = os.path.join(BASE_DIR, "config.json")
     if os.path.exists(config_src):
         shutil.copy2(config_src, os.path.join(output_dir, "config.json"))
-        # 生成签名
+        # 生成签名（ECDSA 私钥仅构建端持有）
         try:
+            from video_generator.crypto_utils import sign_config_url
             with open(config_src, "r", encoding="utf-8") as f:
-                config_content = f.read()
-            _CONFIG_SIGN_KEY = "VideoGen2025ConfigSignatureKey_v1"
-            sig = _hmac.new(_CONFIG_SIGN_KEY.encode("utf-8"), config_content.encode("utf-8"), hashlib.sha256).hexdigest()
+                config_data = json.load(f)
+            sig = sign_config_url(config_data.get("api_base_url", ""))
             with open(os.path.join(output_dir, "config.json.sig"), "w", encoding="utf-8") as sf:
                 sf.write(sig)
             print("  复制 config.json (含签名)")
         except Exception as e:
-            shutil.copy2(config_src, os.path.join(output_dir, "config.json"))
-            print(f"  复制 config.json (签名生成失败: {e})")
+            print(f"  错误: config.json 签名生成失败: {e}")
+            sys.exit(1)
     else:
         print("  错误: config.json 缺失!")
         sys.exit(1)

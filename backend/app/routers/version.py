@@ -90,12 +90,17 @@ async def get_latest_version(
     ):
         patch_info = None
 
-    # 构建返回信息：优先使用最新版本号对应的全量包记录
+    # 构建返回信息：优先使用最新版本号对应的有效全量包记录（必须有下载地址）
     full_info = None
     for v in all_versions:
-        if v.version == latest_version.version and v.update_type == "full":
+        if (v.version == latest_version.version
+                and v.update_type == "full"
+                and v.download_url):
             full_info = v
             break
+    # 既没有可用补丁，也没有可用全量包时，不能返回 download_url=null 的“全量更新”
+    if not patch_info and not full_info:
+        return VersionInfo(has_update=False)
     base_record = full_info or latest_version
 
     base_info = {

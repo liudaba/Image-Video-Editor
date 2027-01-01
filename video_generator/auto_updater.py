@@ -461,6 +461,7 @@ class PatchUpdater:
                 if os.path.exists(zip_path) and os.path.getsize(zip_path) > 0:
                     existing_size = os.path.getsize(zip_path)
                     range_headers = {'Range': f'bytes={existing_size}-'}
+                    resume_resp = None
                     try:
                         resume_resp = get_http_session().get(
                             download_url, stream=True, timeout=(10, 120), headers=range_headers
@@ -478,16 +479,24 @@ class PatchUpdater:
                                     sha256_hash.update(chunk)
                             logger.info(f"补丁包断点续传: 已有 {UpdateManager.format_size(downloaded)}")
                         else:
-                            # 服务器不支持续传，从头开始
+                            # 服务器不支持续传：关闭本次响应后从头下载
+                            resume_resp.close()
                             downloaded = 0
                     except Exception:
+                        if resume_resp is not None:
+                            try:
+                                resume_resp.close()
+                            except Exception:
+                                pass
                         downloaded = 0
 
                 if not resume_mode:
                     resp = get_http_session().get(download_url, stream=True, timeout=(10, 120))
 
                 if resp is None or resp.status_code not in (200, 206):
-                    raise ValueError(f"下载失败: HTTP {resp.status_code}")
+                    if resp is not None:
+                        resp.close()
+                    raise ValueError(f"下载失败: HTTP {resp.status_code if resp is not None else '无响应'}")
 
                 total_size = int(resp.headers.get('content-length', 0))
                 if resume_mode:
