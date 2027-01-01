@@ -46,6 +46,7 @@ import os
 import posixpath
 import time
 import json
+import hashlib
 
 sys.stdout.reconfigure(line_buffering=True)
 
@@ -216,8 +217,19 @@ def main():
         if rc != 0:
             print(f"  [WARN] 创建目录 {remote_dir} 失败")
 
+    changed_rels = set()
     for local_path, remote_path, rel in files_to_sync:
         try:
+            # 上传前比较远程内容，只有真实变动的文件才触发对应重启/构建策略
+            local_bytes = open(local_path, "rb").read()
+            remote_bytes = None
+            try:
+                with sftp.open(remote_path, "rb") as rf:
+                    remote_bytes = rf.read()
+            except IOError:
+                remote_bytes = None
+            if remote_bytes is None or hashlib.sha256(local_bytes).digest() != hashlib.sha256(remote_bytes).digest():
+                changed_rels.add(rel)
             sftp.put(local_path, remote_path)
             success_count += 1
             print(f"  [OK] {rel}")
@@ -235,16 +247,11 @@ def main():
         sys.exit(1)
 
     # ─── [2/3] 重启容器 ────────────────────────────────────
-    # 判断重启策略
-    compose_changed = any(
-        rel == "backend/docker-compose.yml" for _, _, rel in files_to_sync
-    )
-    dockerfile_changed = any(
-        rel == "backend/Dockerfile" for _, _, rel in files_to_sync
-    )
-    requirements_changed = any(
-        rel == "backend/requirements.txt" for _, _, rel in files_to_sync
-    )
+    # 判断重启策略：只统计内容真实变化的文件
+    compose_changed = "backend/docker-compose.yml" in changed_rels
+    dockerfile_changed = "backend/Dockerfile" in changed_rels
+    requirements_changed = "backend/requirements.txt" in changed_rels
+    print(f"  内容变更文件: {len(changed_rels)} 个")
 
     if force_build or dockerfile_changed or requirements_changed:
         # 策略3：后台重建镜像（最慢，Dockerfile 或依赖变更时才需要）
@@ -261,8 +268,8 @@ def main():
         print(f"\n  [2/3] {reason}，后台重建镜像并重启容器（旧容器在构建期间保持运行）...")
         build_cmd = (
             f"cd {SERVER_PROJECT_DIR} && rm -f build_deploy.log build_deploy.exit && "
-            "nohup sh -c 'docker compose up -d --build api > build_deploy.log 2>&1; "
-            "echo EXIT:$? > build_deploy.exit' >/dev/null 2>&1 < /dev/null &"
+            "(nohup sh -c 'docker compose up -d --build api > build_deploy.log 2>&1; "
+            "echo EXIT:$? > build_deploy.exit' >/dev/null 2>&1 < /dev/null &)"
         )
         rc, _, err = exec_cmd(ssh, build_cmd, timeout=20)
         if rc != 0:
